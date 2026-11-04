@@ -1,10 +1,29 @@
 # pyrowave-rs
 
-PyroWave encoder. CPU (`std::simd`), Direct3D 11 `cs_5_0`, OpenGL 4.3 compute, and Vulkan share one packetizer. GPU backends dispatch the wavelet. Quant, analyze, resolve, and RDO pack stay on the CPU path in `src/rdo.rs`.
+This is a Rust rewrite of [PyroWave](https://github.com/Themaister/pyrowave), with added OpenGL and DirectX backends for ancient GPUs.
+
+CPU (`std::simd`), Direct3D 11 `cs_5_0`, OpenGL 4.3 compute, and Vulkan share one packetizer. GPU backends dispatch the wavelet. Quant, analyze, resolve, and RDO pack stay on the CPU path in `src/rdo.rs`.
 
 Packet bytes match across those backends. `Encoder::encode_pair` matches two `Encoder::encode_target` calls, including sequence numbers.
 
 No third-party crates. Requires nightly Rust (`portable_simd`). MIT. `publish = false`.
+
+`cargo build --release` writes three artifacts:
+
+| File | Role |
+| --- | --- |
+| `target/release/libpyrowave_rs.so` | Shared library (`pyrowave_rs.dll` on Windows). |
+| `target/release/libpyrowave_rs.a` | Static archive. |
+| `target/release/pyrowave` | Example encoder/decoder. |
+
+The C API is `include/pyrowave_rs.h`. Link with `-lpyrowave_rs`. `pyrowave_rs_last_error` is thread-local. One encoder handle is not safe to use from two threads at once. The decoder reads a packetized frame on the CPU and writes 8-bit planes.
+
+```sh
+pyrowave encode <cpu|d3d11|opengl|vulkan> <in.i420> <width> <height> <fps_num> <fps_den> <out.pwv>
+pyrowave decode <in.pwv> <out.i420>
+```
+
+`encode` reads planar 8-bit 4:2:0 and writes a PWV1 file. `decode` writes planar 8-bit 4:2:0. `dist/` holds the Linux x86_64 release copies: `libpyrowave_rs.so`, `libpyrowave_rs.a`, `pyrowave`, and `pyrowave_rs.h`.
 
 ## Build
 
