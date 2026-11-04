@@ -1,55 +1,75 @@
 # pyrowave-rs
 
-This is a Rust rewrite of [PyroWave](https://github.com/Themaister/pyrowave), with added OpenGL and DirectX backends for ancient GPUs.
+This is a Rust rewrite of [PyroWave](https://github.com/Themaister/pyrowave). PyroWave is an intra-only wavelet codec for high-bitrate, very low latency video. The upstream encoder is Vulkan compute.
 
-CPU (`std::simd`), Direct3D 11 `cs_5_0`, OpenGL 4.3 compute, and Vulkan share one packetizer. GPU backends dispatch the wavelet. Quant, analyze, resolve, and RDO pack stay on the CPU path in `src/rdo.rs`.
+This crate encodes 8-bit YUV the same way: a CDF 9/7 wavelet, then a hard byte budget. It keeps a Vulkan backend and adds three more, so the wavelet can run on GPUs that do not meet upstream's Vulkan requirements.
 
-Packet bytes match across those backends. `Encoder::encode_pair` matches two `Encoder::encode_target` calls, including sequence numbers.
+- CPU (`std::simd`)
+- OpenGL 4.3 compute
+- Direct3D 11, shader model 5.0 (`cs_5_0`)
+- Vulkan
 
-No third-party crates. Requires nightly Rust (`portable_simd`). MIT. `publish = false`.
+OpenGL 4.3 and Direct3D 11 are the backends for older GPUs. Quantization, rate control, and the final pack run on the CPU for every backend. Upstream does that work on the GPU. That split is what the times below measure.
 
-`cargo build --release` writes three artifacts:
+## Performance
 
-| File | Role |
-| --- | --- |
-| `target/release/libpyrowave_rs.so` | Shared library (`pyrowave_rs.dll` on Windows). |
-| `target/release/libpyrowave_rs.a` | Static archive. |
-| `target/release/pyrowave` | Example encoder/decoder. |
+Measured on 3 November 2026. Release builds, one synthetic 4:2:0 frame, budget `width * height * 3 / 16`. The number is the average wall time for encode, packet count, and packetize. Each run warms up, then continues until it has both 200 frames and 5 seconds, and stops at 60 seconds. GPU runs burn in for a few hundred milliseconds first. Software renderers were left off. The timed GPU is the NVIDIA card.
 
-The C API is `include/pyrowave_rs.h`. Link with `-lpyrowave_rs`. `pyrowave_rs_last_error` is thread-local. One encoder handle is not safe to use from two threads at once. The decoder reads a packetized frame on the CPU and writes 8-bit planes.
+### This Linux machine
+
+Intel Core i5-14400, GeForce RTX 2060 SUPER. Direct3D 11 does not run here.
+
+| Encoder | 1280×720 | 1920×1080 |
+| --- | ---: | ---: |
+| PyroWave, Vulkan | 0.48 ms | 0.91 ms |
+| pyrowave-rs, Vulkan | 78.4 ms | 167.9 ms |
+| pyrowave-rs, OpenGL 4.3 | 114.2 ms | 232.6 ms |
+| pyrowave-rs, CPU | 147.7 ms | 320.9 ms |
+
+### HYTE
+
+Windows, Intel Core i9-13900K, GeForce RTX 3060.
+
+| Encoder | 1280×720 | 1920×1080 |
+| --- | ---: | ---: |
+| PyroWave, Vulkan | 0.56 ms | 0.94 ms |
+| pyrowave-rs, Vulkan | 96.3 ms | 208.8 ms |
+| pyrowave-rs, OpenGL 4.3 | 128.9 ms | 252.7 ms |
+| pyrowave-rs, Direct3D 11 | 170.9 ms | 303.0 ms |
+| pyrowave-rs, CPU | 175.8 ms | 382.5 ms |
+
+Upstream stays under a millisecond because the encode is a GPU dispatch. In this crate the wavelet is the GPU part, and on these cards that is the smaller part of the frame. Vulkan is the fastest Rust backend on both machines, then OpenGL, then Direct3D 11, then the CPU. The four Rust backends wrote the same packet size for a given resolution: 172,760 bytes at 720p and 388,676 bytes at 1080p.
+
+The 1080p CPU runs, and HYTE's 1080p Direct3D 11 run, hit the 60 second cap a few frames short of 200. HYTE's 720p upstream sample is 8,000 frames in 4.5 seconds, which is where that tool stops. On the Linux machine the CPU and Vulkan samples stayed close to the average. HYTE moved more: Vulkan at 1080p ran from 105 ms to 381 ms.
+
+## Using it
+
+Nightly Rust (`portable_simd`). No third-party crates.
+
+```sh
+cargo build --release
+cargo test
+cargo run --release --example perf -- vulkan 1920 1080
+```
+
+`perf` is the benchmark above. It also takes `cpu`, `opengl`, or `d3d11`, then width and height.
+
+On NixOS, `nix-shell` puts the Vulkan loader and libglvnd on the library path. The encoder picks an NVIDIA device when that driver is visible.
+
+The `pyrowave` binary reads raw 4:2:0 and writes a PWV1 file, or the other way around. Raw frames are Y, then U, then V. `encode` uses the default budget, at least 32,768 bytes.
 
 ```sh
 pyrowave encode <cpu|d3d11|opengl|vulkan> <in.i420> <width> <height> <fps_num> <fps_den> <out.pwv>
 pyrowave decode <in.pwv> <out.i420>
 ```
 
-`encode` reads planar 8-bit 4:2:0 and writes a PWV1 file. `decode` writes planar 8-bit 4:2:0. `dist/` holds the Linux x86_64 release copies: `libpyrowave_rs.so`, `libpyrowave_rs.a`, `pyrowave`, and `pyrowave_rs.h`.
-
-## Build
-
-```sh
-cargo test
-cargo run --release --example clip_raw -- cpu clip.i420 1920 1080 72 24 1 out.raw
-cargo run --release --example perf -- cpu 1280 720
-```
-
-On NixOS, `nix-shell` puts `vulkan-loader` and `libglvnd` on the library path. The encoder prefers an NVIDIA device when that ICD is visible. Lavapipe stays available when `VK_DRIVER_FILES` is unset, because the crate publishes `/run/opengl-driver/share/vulkan/icd.d`.
-
-```sh
-nix-shell
-# lavapipe only:
-# VK_DRIVER_FILES=/run/opengl-driver/share/vulkan/icd.d/lvp_icd.x86_64.json
-```
-
-## Encode
-
-Input is 8-bit planar YUV, `Chroma::Yuv420` or `Chroma::Yuv444`. Width and height are even and non-zero for 4:2:0.
+From Rust:
 
 ```rust
 use pyrowave_rs::{Backend, Chroma, CreateInfo, Encoder, YuvFrame};
 
 let mut enc = Encoder::create(CreateInfo {
-    backend: Backend::Cpu,
+    backend: Backend::Vulkan,
     allow_software: false,
 })?;
 let target = Encoder::default_target(width, height);
@@ -57,36 +77,12 @@ enc.encode_target(
     &YuvFrame { width, height, chroma: Chroma::Yuv420, y, u, v },
     target,
 )?;
-let mut bits = vec![0u8; target as usize];
-let packets = enc.packetize(bits.len(), &mut bits)?;
 ```
 
-`default_target` is `W * H * 3 / 16`, at least 32768, rounded down to a multiple of 4. That budget includes the 8-byte sequence header. `encode` uses it. `encode_target` takes a caller-chosen budget. A zero budget returns an error.
+`cargo build --release` also writes `libpyrowave_rs.so` and `libpyrowave_rs.a`. A Windows build writes `pyrowave_rs.dll`. The C header is `include/pyrowave_rs.h`. Link with `-lpyrowave_rs`. `pyrowave_rs_last_error` is thread-local. One encoder handle is for one thread.
 
-`encode_pair` fills the next frame in the other scratch slot. On a GPU backend it submits that frame's first wavelet level, packs the current frame, then finishes the pyramid and packs the next frame. `packetize_previous` writes the first frame. `packetize` writes the second. `encode_target` still returns the frame it was given.
+`clip_raw` encodes a raw file from the command line. `same_rdo` checks that the Rust backends packetize one frame the same way.
 
-`allow_software` lets D3D11 accept WARP and OpenGL accept llvmpipe, softpipe, and SwiftShader. Default devices stay on hardware. Vulkan can use lavapipe when software devices are allowed. `Encoder::device_name` is the renderer or adapter name. It is empty on CPU.
+## Disclaimer
 
-## PWV1 file
-
-`clip_raw` writes one 24-byte `PWV1` header (`pwv1_header`: limited-range BT.709 4:2:0, left chroma siting, 8-bit), then each frame as a little-endian byte count and one packetized frame. `pwv1_one_frame` builds the same layout for a single frame.
-
-```text
-clip_raw <cpu|d3d11|opengl|vulkan> <i420> <width> <height> <frames> <fps_num> <fps_den> <out.raw>
-```
-
-The raw input is planar 4:2:0: `Y` (`W*H`), then `U` and `V` (`W*H/4` each). Pairs of frames go through `encode_pair`. A trailing frame uses `encode_target`.
-
-## Examples
-
-| Example | What it does |
-| --- | --- |
-| `clip_raw` | Encode a raw 4:2:0 file to a PWV1 sequence. |
-| `perf` | Wall time for encode, packet count, and packetize. Synthetic I420, 20 warmup frames, then at least 200 frames and 5 seconds. |
-| `same_rdo` | Packet-compare every Rust backend on one synthetic 4:2:0 frame. On Windows it can also compare the original `libpyrowave-shared-1.dll`. |
-
-`perf` takes `cpu`, `d3d11`, `opengl`, or `vulkan`, then width and height. Default size is 1280×720.
-
-## Tests
-
-`cargo test` covers CPU encode, the SIMD wavelet, RDO, D3D11 submission, backend selection, and packet match across backends. Vulkan matches the CPU packet or returns the loader error. D3D11 and OpenGL call the real device constructors.
+The table is frame time for one synthetic picture on two desktop machines. It says nothing about image quality, decode, or a live stream. The upstream rows are PyroWave's own Vulkan encoder on the NVIDIA GPU. The Rust GPU rows include the CPU rate-control work, which is the gap with upstream. OpenGL 4.3 and Direct3D 11 are there for older GPUs; the cards timed here are a 2060 SUPER and a 3060. MIT license.
