@@ -192,7 +192,7 @@ pub fn build_plan(
 
     let yb = (width as usize) * (height as usize);
     let cb = (cw as usize) * (ch as usize);
-    let in_bytes = yb + 2 * cb;
+    let in_bytes = (yb + 2 * cb + 15) & !15;
     let mut dwt_job_bytes = vec![0u8; 15 * 32];
     let mut dwt_grids = [(0u32, 0u32); 5];
     for level in 0..5usize {

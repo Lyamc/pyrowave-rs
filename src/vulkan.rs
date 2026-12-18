@@ -818,6 +818,10 @@ unsafe fn encode_full(
     std::ptr::copy_nonoverlapping(y.as_ptr(), full.map_staging, yb);
     std::ptr::copy_nonoverlapping(u.as_ptr(), full.map_staging.add(yb), cb);
     std::ptr::copy_nonoverlapping(v.as_ptr(), full.map_staging.add(yb + cb), cb);
+    let used = yb + 2 * cb;
+    if full.plan.in_bytes > used {
+        std::ptr::write_bytes(full.map_staging.add(used), 0, full.plan.in_bytes - used);
+    }
     let meta_ptr = full.map_meta as *mut u32;
     *meta_ptr.add(full.plan.count32 * 2) = 0;
     let epoch = {
@@ -839,7 +843,7 @@ unsafe fn encode_full(
         ACCESS_HOST_WRITE,
         ACCESS_TRANSFER_READ | ACCESS_SHADER_READ | ACCESS_SHADER_WRITE,
     );
-    let copy = CopyRegion { src: 0, dst: 0, size: (yb + 2 * cb) as u64 };
+    let copy = CopyRegion { src: 0, dst: 0, size: full.plan.in_bytes as u64 };
     (gpu.procs.copy)(cmd, full.staging, full.planes, 1, &copy);
     let savings_bytes = (2052usize * 4) as u64;
     let quant_bytes = (full.plan.count32 * 4).max(4) as u64;
@@ -1525,41 +1529,6 @@ fn getenv_set(key: &str) -> bool {
     }
     unsafe { !getenv(k.as_ptr()).is_null() }
 }
-
-/// Point the loader at one ICD JSON (for example lavapipe) when the caller has
-/// not already set `VK_DRIVER_FILES` or `VK_ICD_FILENAMES`.
-#[cfg(all(unix, test))]
-fn pin_named_icd(needle: &str) {
-    if getenv_set("VK_DRIVER_FILES") || getenv_set("VK_ICD_FILENAMES") {
-        return;
-    }
-    let dir = std::path::Path::new("/run/opengl-driver/share/vulkan/icd.d");
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let needle = needle.to_ascii_lowercase();
-    let Some(path) = rd.flatten().map(|ent| ent.path()).find(|p| {
-        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
-        name.contains(&needle) && name.ends_with(".json")
-    }) else {
-        return;
-    };
-    let Ok(key) = CString::new("VK_DRIVER_FILES") else {
-        return;
-    };
-    let Ok(val) = CString::new(path.to_string_lossy().as_ref()) else {
-        return;
-    };
-    extern "C" {
-        fn setenv(name: *const c_char, value: *const c_char, overwrite: i32) -> i32;
-    }
-    unsafe {
-        let _ = setenv(key.as_ptr(), val.as_ptr(), 0);
-    }
-}
-
-#[cfg(all(not(unix), test))]
-fn pin_named_icd(_needle: &str) {}
 
 #[cfg(unix)]
 fn publish_driver_files() {

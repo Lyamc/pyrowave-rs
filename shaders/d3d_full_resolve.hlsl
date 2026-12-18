@@ -15,6 +15,16 @@ struct RdoOp
     uint packed_op;
 };
 
+uint mul_u(uint a, uint b)
+{
+#ifdef PYRO_AMD
+    precise float product = float(a) * float(b);
+    return (uint)product;
+#else
+    return a * b;
+#endif
+}
+
 StructuredBuffer<uint> savings : register(t5);
 StructuredBuffer<RdoOp> ops_buf : register(t6);
 RWStructuredBuffer<uint> quant_data : register(u7);
@@ -22,7 +32,7 @@ RWStructuredBuffer<uint> quant_data : register(u7);
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
 {
-    uint xid = gid.x * 64u + tid.x;
+    uint xid = (gid.x << 6u) + tid.x;
     if (xid >= 2048u) return;
     int required0 = (int)savings[2048] - target_words;
     int x = (int)xid;
@@ -45,7 +55,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
             uint blk = 0u;
             uint qv = 0u;
             if (idx < per_sub) {
-                RdoOp op = ops_buf[(uint)x * per_sub + idx];
+                RdoOp op = ops_buf[mul_u((uint)x, per_sub) + idx];
                 uint raw = (uint)op.quant;
                 if ((raw >> 4u) == epoch) {
                     sav = op.packed_op >> 16;

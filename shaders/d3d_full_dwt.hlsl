@@ -13,6 +13,11 @@ cbuffer DwtPush : register(b0)
 
 ByteAddressBuffer planes_in : register(t0);
 RWStructuredBuffer<float> bands : register(u1);
+#ifdef PYRO_AMD
+// TeraScale 2 clears the even dword on a groupshared packed fp16 store.
+// A UAV dword scratch round-trips the same bits.
+RWStructuredBuffer<uint> dwt_scratch : register(u2);
+#endif
 StructuredBuffer<uint> byte_lut : register(t11);
 
 struct DwtJob
@@ -36,9 +41,42 @@ static const float DELTA = 0.443506852043971;
 static const float KCOEF = 1.230174104914001;
 static const float INV_K = 1.0 / KCOEF;
 
+#ifndef PYRO_AMD
 groupshared uint sm[20 * 41];
+#endif
 
 static DwtJob J;
+static uint g_scratch_base;
+
+// TeraScale 2 integer multiply does not return a full 32-bit product.
+// DWT index products stay below 2^24, where an f32 product is exact.
+uint mul_u(uint a, uint b)
+{
+#ifdef PYRO_AMD
+    precise float product = float(a) * float(b);
+    return (uint)product;
+#else
+    return a * b;
+#endif
+}
+
+int mul_i(int a, int b)
+{
+#ifdef PYRO_AMD
+    return (int)mul_u((uint)a, (uint)b);
+#else
+    return a * b;
+#endif
+}
+
+void tile_barrier()
+{
+#ifdef PYRO_AMD
+    AllMemoryBarrierWithGroupSync();
+#else
+    GroupMemoryBarrierWithGroupSync();
+#endif
+}
 
 uint f16_from_bits(uint bits)
 {
@@ -82,14 +120,20 @@ uint f32_to_f16(float val)
 {
     uint bits = asuint(val);
 #ifdef PYRO_AMD
+    // The integer converter returns only the sign bit for some live registers.
+    // Hardware f32tof16 stays correct on those, except it truncates where
+    // RTNE rounds up. Prefer the integer result, and fix the hardware result
+    // when the integer path collapses.
     uint hw = f32tof16(val);
+    bits ^= (uint)J.res_w;
+    bits ^= (uint)J.res_w;
+    uint soft = f16_from_bits(bits);
     uint mant = bits & 0x007fffffu;
     uint roundb = (mant >> 12u) & 1u;
     uint sticky = mant & 0x0fffu;
     uint exp = (bits >> 23u) & 0xffu;
     int e = (int)exp - 127 + 15;
     uint sign = hw & 0x8000u;
-    uint soft = f16_from_bits(bits);
     uint fixed = hw;
     if (exp > 0u && exp < 255u && e > 0 && e < 31) {
         uint h = mant >> 13u;
@@ -193,11 +237,11 @@ int gather_raw(int coord, int resolution, int aligned)
 
 float load_wrapped(int xx, int yy)
 {
-    uint idx = (uint)yy * (uint)J.res_w + (uint)xx;
+    uint idx = mul_u((uint)yy, (uint)J.res_w) + (uint)xx;
     if (J.src_kind == 0) {
         uint bi = J.src_off + idx;
         uint word = planes_in.Load((bi >> 2u) * 4u);
-        uint bytev = (word >> ((bi & 3u) * 8u)) & 0xffu;
+        uint bytev = (word >> ((bi & 3u) << 3u)) & 0xffu;
         return asfloat(byte_lut[bytev]) - 0.5f;
     }
     return bands[J.src_off + idx];
@@ -224,9 +268,22 @@ void unswizzle(int index, out int x, out int y)
     x = ((index >> 1) & 3) | (((index >> 5) & 1) << 2);
 }
 
+uint cell_index(int y, int x)
+{
+#ifdef PYRO_AMD
+    return g_scratch_base + mul_u((uint)y, 41u) + (uint)x;
+#else
+    return mul_u((uint)y, 41u) + (uint)x;
+#endif
+}
+
 float2 ld(int y, int x)
 {
-    uint bits = sm[y * 41 + x];
+#ifdef PYRO_AMD
+    uint bits = dwt_scratch[cell_index(y, x)];
+#else
+    uint bits = sm[cell_index(y, x)];
+#endif
     float lo = f16_to_f32(bits & 0xffffu);
     float hi = f16_to_f32(bits >> 16u);
     return float2(lo, hi);
@@ -236,7 +293,11 @@ void st(int y, int x, float2 v)
 {
     uint lo = f32_to_f16(v.x);
     uint hi = f32_to_f16(v.y);
-    sm[y * 41 + x] = lo | (hi << 16u);
+#ifdef PYRO_AMD
+    dwt_scratch[cell_index(y, x)] = lo | (hi << 16u);
+#else
+    sm[cell_index(y, x)] = lo | (hi << 16u);
+#endif
 }
 
 void load_apron(int local, int gx, int gy)
@@ -303,7 +364,7 @@ void xform8(int local)
     float2 v13 = ld(local_coord_y, local_coord_x + 13);
     float2 v14 = ld(local_coord_y, local_coord_x + 14);
     float2 v15 = ld(local_coord_y, local_coord_x + 15);
-    GroupMemoryBarrierWithGroupSync();
+    tile_barrier();
     float2 sALPHA_1 = v0 + v2;
     v1 = float2(madd(ALPHA, sALPHA_1.x, v1.x), madd(ALPHA, sALPHA_1.y, v1.y));
     float2 sALPHA_3 = v2 + v4;
@@ -366,7 +427,7 @@ void xform8(int local)
     float2 b5 = v11 * KCOEF;
     st(ybase + 3, xbase, float2(a5.x, b5.x));
     st(ybase + 3, xbase + 1, float2(a5.y, b5.y));
-    GroupMemoryBarrierWithGroupSync();
+    tile_barrier();
 }
 
 void xform4(int local)
@@ -394,7 +455,7 @@ void xform4(int local)
         v10 = ld(local_coord_y, local_coord_x + 10);
         v11 = ld(local_coord_y, local_coord_x + 11);
     }
-    GroupMemoryBarrierWithGroupSync();
+    tile_barrier();
     if (active_lane) {
         float2 sALPHA_1 = v0 + v2;
         v1 = float2(madd(ALPHA, sALPHA_1.x, v1.x), madd(ALPHA, sALPHA_1.y, v1.y));
@@ -433,14 +494,14 @@ void xform4(int local)
         st((local_coord_x >> 1) + 1, local_coord_y << 1, float2(a3.x, b3.x));
         st((local_coord_x >> 1) + 1, (local_coord_y << 1) + 1, float2(a3.y, b3.y));
     }
-    GroupMemoryBarrierWithGroupSync();
+    tile_barrier();
 }
 
 void store_out(int local, int gx, int gy)
 {
     int ow = J.aligned_w >> 1;
     int oh = J.aligned_h >> 1;
-    int span = ow * oh;
+    int span = mul_i(ow, oh);
     int lx;
     int ly0;
     unswizzle(local, lx, ly0);
@@ -451,11 +512,11 @@ void store_out(int local, int gx, int gy)
             int img_x = (gx << 4) + (x >> 1);
             int img_y = (gy << 4) + y;
             if (img_x >= 0 && img_y >= 0 && img_x < ow && img_y < oh) {
-                uint at = J.dst_off + (uint)(img_y * ow + img_x);
+                uint at = J.dst_off + (uint)(mul_i(img_y, ow) + img_x);
                 bands[at] = v0.x;
                 bands[at + (uint)span] = v1.x;
-                bands[at + (uint)(2 * span)] = v0.y;
-                bands[at + (uint)(3 * span)] = v1.y;
+                bands[at + (uint)(span << 1)] = v0.y;
+                bands[at + (uint)(span + (span << 1))] = v1.y;
             }
         }
     }
@@ -464,12 +525,22 @@ void store_out(int local, int gx, int gy)
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
 {
-    J = jobs[g_level * 3u + gid.z];
+    J = jobs[mul_u(g_level, 3u) + gid.z];
     int local = (int)tid.x;
     int gx = (int)gid.x;
     int gy = (int)gid.y;
+#ifdef PYRO_AMD
+    uint tile = mul_u(gid.y, pad0) + gid.x;
+    tile = mul_u(gid.z, mul_u(pad1, pad0)) + tile;
+    g_scratch_base = mul_u(tile, 820u);
+    [loop]
+    for (int z = local; z < 820; z += 64) {
+        dwt_scratch[g_scratch_base + (uint)z] = 0u;
+    }
+    tile_barrier();
+#endif
     load_apron(local, gx, gy);
-    GroupMemoryBarrierWithGroupSync();
+    tile_barrier();
     xform8(local);
     xform4(local);
     xform8(local);

@@ -46,7 +46,7 @@ const GL_UNSIGNED_INT: u32 = 0x1405;
 const GL_MAJOR_VERSION: u32 = 0x821B;
 const GL_MINOR_VERSION: u32 = 0x821C;
 const GL_RENDERER: u32 = 0x1F01;
-const GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS: u32 = 0x90DF;
+const GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS: u32 = 0x90DD;
 
 pub fn is_software_renderer(name: &str) -> bool {
     name.contains("llvmpipe") || name.contains("softpipe") || name.contains("SwiftShader")
@@ -979,6 +979,10 @@ unsafe fn encode_full_gl(
     upload_ssbo(gl, &full.planes, y);
     write_bytes(gl, &full.planes, yb, u);
     write_bytes(gl, &full.planes, yb + cb, v);
+    let used = yb + 2 * cb;
+    if full.plan.in_bytes > used {
+        write_bytes(gl, &full.planes, used, &full.zero_buf[..full.plan.in_bytes - used]);
+    }
     write_bytes(gl, &full.savings, 0, &full.zero_buf[..savings_bytes]);
     write_bytes(gl, &full.quant, 0, &full.zero_buf[..quant_bytes]);
     write_bytes(gl, &full.meta, count32 * 2 * 4, &[0u8; 4]);

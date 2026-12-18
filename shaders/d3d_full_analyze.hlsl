@@ -65,6 +65,25 @@ groupshared float s_dist[32];
 groupshared uint s_cost[32];
 groupshared uint s_bucket[32];
 
+uint mul_u(uint a, uint b)
+{
+#ifdef PYRO_AMD
+    precise float product = float(a) * float(b);
+    return (uint)product;
+#else
+    return a * b;
+#endif
+}
+
+int mul_i(int a, int b)
+{
+#ifdef PYRO_AMD
+    return (int)mul_u((uint)a, (uint)b);
+#else
+    return a * b;
+#endif
+}
+
 float soft_fma(float a, float b, float c)
 {
     precise float ph = a * b;
@@ -235,7 +254,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     uint lid = tid.x;
     uint slot = lid >> 4u;
     uint qi = lid & 15u;
-    uint bi = gid.x * 2u + slot;
+    uint bi = (gid.x << 1u) + slot;
     bool valid = bi < count32;
 
     BandInfo bi_info = {0, 0, 0.0f, 0.0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
@@ -257,14 +276,14 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
         }
         int lx = sub & 3;
         int ly = sub >> 2;
-        int x8 = 4 * bx + lx;
-        int y8 = 4 * by + ly;
+        int x8 = (bx << 2) + lx;
+        int y8 = (by << 2) + ly;
         if (x8 >= bi_info.n8x || y8 >= bi_info.n8y) {
             dl[sub] = 0.0f;
             cl[sub] = 0u;
             continue;
         }
-        uint si = (uint)(bi_info.off8 + y8 * bi_info.stride8 + x8);
+        uint si = (uint)(bi_info.off8 + mul_i(y8, bi_info.stride8) + x8);
         uint planes = subs_buf[si].planes;
         uint idx = qi;
         if (idx > planes) idx = planes;
@@ -302,42 +321,42 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
         uint v3 = u6 + u7;
         uint csum = (v0 + v1) + (v2 + v3);
         if (csum != 0u) csum += 64u;
-        s_cost[slot * 16u + qi] = (csum + 31u) >> 5u;
-        s_dist[slot * 16u + qi] = dsum;
+        s_cost[(slot << 4u) + qi] = (csum + 31u) >> 5u;
+        s_dist[(slot << 4u) + qi] = dsum;
     }
     GroupMemoryBarrierWithGroupSync();
     if (valid) {
-        float d0 = s_dist[slot * 16u];
-        float cbase = (float)s_cost[slot * 16u];
+        float d0 = s_dist[(slot << 4u)];
+        float cbase = (float)s_cost[(slot << 4u)];
         uint bucket = 0u;
         if (qi != 0u) {
-            bucket = bucket_of(s_dist[slot * 16u + qi], (float)s_cost[slot * 16u + qi], d0, cbase);
+            bucket = bucket_of(s_dist[(slot << 4u) + qi], (float)s_cost[(slot << 4u) + qi], d0, cbase);
         }
-        s_bucket[slot * 16u + qi] = bucket;
+        s_bucket[(slot << 4u) + qi] = bucket;
     } else {
-        s_bucket[slot * 16u + qi] = 0u;
+        s_bucket[(slot << 4u) + qi] = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
     if (valid && qi == 0u) {
         uint old_sum;
-        InterlockedAdd(savings[2048], s_cost[slot * 16u], old_sum);
+        InterlockedAdd(savings[2048], s_cost[(slot << 4u)], old_sum);
         for (uint i = 0u; i < 16u; i++) {
             uint lim = 112u + i;
-            uint bv = s_bucket[slot * 16u + i];
+            uint bv = s_bucket[(slot << 4u) + i];
             if (bv > lim) bv = lim;
-            s_bucket[slot * 16u + i] = bv;
+            s_bucket[(slot << 4u) + i] = bv;
         }
         for (uint si = 0u; si < 4u; si++) {
             uint sh = 1u << si;
             uint old[16];
             for (uint j0 = 0u; j0 < 16u; j0++) {
-                old[j0] = s_bucket[slot * 16u + j0];
+                old[j0] = s_bucket[(slot << 4u) + j0];
             }
             for (uint j1 = 0u; j1 < 16u; j1++) {
                 if (j1 >= sh) {
                     uint up = old[j1 - sh] + sh;
-                    if (up > s_bucket[slot * 16u + j1]) {
-                        s_bucket[slot * 16u + j1] = up;
+                    if (up > s_bucket[(slot << 4u) + j1]) {
+                        s_bucket[(slot << 4u) + j1] = up;
                     }
                 }
             }
@@ -345,16 +364,16 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     }
     GroupMemoryBarrierWithGroupSync();
     if (valid && qi >= 1u) {
-        uint saving = s_cost[slot * 16u + qi - 1u] - s_cost[slot * 16u + qi];
+        uint saving = s_cost[(slot << 4u) + qi - 1u] - s_cost[(slot << 4u) + qi];
         if (saving != 0u) {
-            uint b = s_bucket[slot * 16u + qi];
+            uint b = s_bucket[(slot << 4u) + qi];
             uint subdivision = bi >> shamt;
             if (b < 128u && subdivision < 16u) {
                 uint old_sum;
-                InterlockedAdd(savings[b * 16u + subdivision], saving, old_sum);
+                InterlockedAdd(savings[(b << 4u) + subdivision], saving, old_sum);
             }
-            uint op_slot = bi + b * align_value;
-            if (op_slot < 2048u * per_sub) {
+            uint op_slot = bi + mul_u(b, align_value);
+            if (op_slot < (per_sub << 11u)) {
                 ops_buf[op_slot].quant = (int)((epoch << 4u) | qi);
                 ops_buf[op_slot].packed_op = (bi & 0xffffu) | (saving << 16);
             }

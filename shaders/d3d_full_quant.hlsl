@@ -64,13 +64,32 @@ StructuredBuffer<ClusterEntry> clusters : register(t12);
 static int g_w;
 static int g_h;
 static uint g_pix;
-static uint g_base_word;
-static uint g_byte_pos;
+static uint g_word_pos;
+static uint g_slot;
 static uint g_acc;
 
-uint f32_to_f16(float val)
+uint mul_u(uint a, uint b)
 {
-    uint bits = asuint(val);
+#ifdef PYRO_AMD
+    precise float product = float(a) * float(b);
+    return (uint)product;
+#else
+    return a * b;
+#endif
+}
+
+int mul_i(int a, int b)
+{
+#ifdef PYRO_AMD
+    return (int)mul_u((uint)a, (uint)b);
+#else
+    return a * b;
+#endif
+}
+
+#ifdef PYRO_AMD
+uint f16_from_bits(uint bits)
+{
     uint sign = (bits >> 16u) & 0x8000u;
     int exp = (int)((bits >> 23u) & 0xffu);
     uint mant = bits & 0x007fffffu;
@@ -106,9 +125,75 @@ uint f32_to_f16(float val)
     }
     return sign | ((uint)e << 10u) | h;
 }
+#endif
+
+uint f32_to_f16(float val)
+{
+    uint bits = asuint(val);
+#ifdef PYRO_AMD
+    uint hw = f32tof16(val);
+    bits ^= total8;
+    bits ^= total8;
+    uint soft = f16_from_bits(bits);
+    uint mant = bits & 0x007fffffu;
+    uint roundb = (mant >> 12u) & 1u;
+    uint sticky = mant & 0x0fffu;
+    uint exp = (bits >> 23u) & 0xffu;
+    int e = (int)exp - 127 + 15;
+    uint sign = hw & 0x8000u;
+    uint fixed = hw;
+    if (exp > 0u && exp < 255u && e > 0 && e < 31) {
+        uint h = mant >> 13u;
+        uint trunc = sign | ((uint)e << 10u) | h;
+        if (hw == trunc && roundb == 1u && (sticky != 0u || (h & 1u) == 1u)) {
+            fixed = sign | ((hw & 0x7fffu) + 1u);
+        }
+    }
+    if ((soft & 0x7fffu) == 0u && (hw & 0x7fffu) != 0u) return fixed;
+    return soft;
+#else
+    uint sign = (bits >> 16u) & 0x8000u;
+    int exp = (int)((bits >> 23u) & 0xffu);
+    uint mant = bits & 0x007fffffu;
+    if (exp == 255) {
+        if (mant == 0u) return sign | 0x7c00u;
+        uint nan = mant >> 13u;
+        if (nan == 0u) nan = 1u;
+        return sign | 0x7c00u | nan;
+    }
+    if (exp == 0) return sign;
+    int e = exp - 127 + 15;
+    if (e >= 31) return sign | 0x7c00u;
+    if (e <= 0) {
+        if (e < -10) return sign;
+        uint m = mant | 0x00800000u;
+        uint shift = (uint)(14 - e);
+        uint h = m >> shift;
+        uint rem = m & ((1u << shift) - 1u);
+        uint tie = 1u << (shift - 1u);
+        if (rem > tie || (rem == tie && (h & 1u) == 1u)) h += 1u;
+        return sign | h;
+    }
+    uint h = mant >> 13u;
+    uint roundb = (mant >> 12u) & 1u;
+    uint sticky = mant & 0x0fffu;
+    if (roundb == 1u && (sticky != 0u || (h & 1u) == 1u)) {
+        h += 1u;
+        if (h == 0x400u) {
+            h = 0u;
+            e += 1;
+            if (e >= 31) return sign | 0x7c00u;
+        }
+    }
+    return sign | ((uint)e << 10u) | h;
+#endif
+}
 
 float f16_to_f32(uint h)
 {
+#ifdef PYRO_AMD
+    return f16tof32(h);
+#else
     uint sign = (h & 0x8000u) << 16u;
     uint exp = (h >> 10u) & 0x1fu;
     uint mant = h & 0x03ffu;
@@ -132,6 +217,7 @@ float f16_to_f32(uint h)
         bits = sign | ((exp + (uint)(127 - 15)) << 23u) | (mant << 13u);
     }
     return asfloat(bits);
+#endif
 }
 
 float round16(float x)
@@ -180,7 +266,7 @@ float madd(float a, float b, float c)
 float texel_at(int x, int y)
 {
     if (x < 0 || y < 0 || x >= g_w || y >= g_h) return 0.0f;
-    return bands[g_pix + (uint)(y * g_w + x)];
+    return bands[g_pix + (uint)(mul_i(y, g_w) + x)];
 }
 
 float tree8f(float v0, float v1, float v2, float v3, float v4, float v5, float v6, float v7)
@@ -354,12 +440,18 @@ float full_err_lane(Lane l, float inv_q2)
 
 void emit_byte(uint b)
 {
-    g_acc |= (b & 0xffu) << ((g_byte_pos & 3u) * 8u);
-    if ((g_byte_pos & 3u) == 3u) {
-        payload[g_base_word + (g_byte_pos >> 2u)] = g_acc;
+    uint v = b & 0xffu;
+    if (g_slot == 0u) g_acc = v;
+    else if (g_slot == 1u) g_acc |= v << 8u;
+    else if (g_slot == 2u) g_acc |= v << 16u;
+    else g_acc |= v << 24u;
+    g_slot += 1u;
+    if (g_slot == 4u) {
+        payload[g_word_pos] = g_acc;
+        g_word_pos += 1u;
+        g_slot = 0u;
         g_acc = 0u;
     }
-    g_byte_pos += 1u;
 }
 
 void write_lane(Lane l, int early, int quality, int pc)
@@ -375,36 +467,38 @@ void write_lane(Lane l, int early, int quality, int pc)
     if (l.b.z < 0.0f) sign |= 1u << 6u;
     if (l.b.w < 0.0f) sign |= 1u << 7u;
     emit_byte(sign);
-    int a0 = abs((int)l.a.x);
-    int a1 = abs((int)l.a.y);
-    int a2 = abs((int)l.a.z);
-    int a3 = abs((int)l.a.w);
-    int a4 = abs((int)l.b.x);
-    int a5 = abs((int)l.b.y);
-    int a6 = abs((int)l.b.z);
-    int a7 = abs((int)l.b.w);
+    uint v0 = (uint)abs((int)l.a.x);
+    uint v1 = (uint)abs((int)l.a.y);
+    uint v2 = (uint)abs((int)l.a.z);
+    uint v3 = (uint)abs((int)l.a.w);
+    uint v4 = (uint)abs((int)l.b.x);
+    uint v5 = (uint)abs((int)l.b.y);
+    uint v6 = (uint)abs((int)l.b.z);
+    uint v7 = (uint)abs((int)l.b.w);
     int iters = quality + pc;
-    for (int qbit = iters - 1; qbit >= 0; qbit--) {
+    uint mask = 1u;
+    for (int k = 0; k < iters - 1; k++) {
+        mask <<= 1u;
+    }
+    for (int qbit = 0; qbit < iters; qbit++) {
         uint byte_v = 0u;
-        uint sh = (uint)qbit;
-        if (sh < 32u) {
-            byte_v |= (((uint)a0 >> sh) & 1u) << 0u;
-            byte_v |= (((uint)a1 >> sh) & 1u) << 1u;
-            byte_v |= (((uint)a2 >> sh) & 1u) << 2u;
-            byte_v |= (((uint)a3 >> sh) & 1u) << 3u;
-            byte_v |= (((uint)a4 >> sh) & 1u) << 4u;
-            byte_v |= (((uint)a5 >> sh) & 1u) << 5u;
-            byte_v |= (((uint)a6 >> sh) & 1u) << 6u;
-            byte_v |= (((uint)a7 >> sh) & 1u) << 7u;
-        }
+        if ((v0 & mask) != 0u) byte_v |= 1u;
+        if ((v1 & mask) != 0u) byte_v |= 2u;
+        if ((v2 & mask) != 0u) byte_v |= 4u;
+        if ((v3 & mask) != 0u) byte_v |= 8u;
+        if ((v4 & mask) != 0u) byte_v |= 16u;
+        if ((v5 & mask) != 0u) byte_v |= 32u;
+        if ((v6 & mask) != 0u) byte_v |= 64u;
+        if ((v7 & mask) != 0u) byte_v |= 128u;
         emit_byte(byte_v);
+        mask >>= 1u;
     }
 }
 
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
 {
-    uint idx = gid.x * 64u + tid.x;
+    uint idx = (gid.x << 6u) + tid.x;
     if (idx >= total8) return;
     ClusterEntry ce = clusters[idx];
     BandInfo bi = band_infos[ce.band];
@@ -412,8 +506,8 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     g_h = bi.h;
     g_pix = (uint)bi.pix_off;
 
-    int x0 = ce.bx * 8;
-    int y0 = ce.by * 8;
+    int x0 = ce.bx << 3;
+    int y0 = ce.by << 3;
     int y1 = y0 + 2;
     int y2 = y0 + 4;
     int y3 = y0 + 6;
@@ -455,7 +549,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     float inv_q;
     if (quant_code < 16u) {
         quant_scale = asfloat(byte_lut[256u + quant_code]);
-        inv_q = asfloat(byte_lut[272u + (uint)ce.band * 16u + quant_code]);
+        inv_q = asfloat(byte_lut[272u + ((uint)ce.band << 4u) + quant_code]);
     } else {
         float bq = (float)quant_code / 8.0f + 0.25f;
         float q1 = 1.0f / bq;
@@ -525,7 +619,8 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
 
     precise float inv_q2 = inv_q * inv_q;
 
-    uint offset_bytes = idx * stride_words * 4u;
+    uint base_word = mul_u(idx, stride_words);
+    uint offset_bytes = base_word << 2u;
     uint code_word = ((uint)quality << 16u);
     code_word = (code_word & ~(0xfu << 20u)) | ((quant_code & 0xfu) << 20u);
     code_word |= ((uint)pc0 & 3u) << 0u;
@@ -548,7 +643,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     int p5 = (e5 - 1 > 0) ? (e5 - 1) : 0;
     int p6 = (e6 - 1 > 0) ? (e6 - 1) : 0;
     int p7 = (e7 - 1 > 0) ? (e7 - 1) : 0;
-    uint late0 = (uint)(8 * (p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7) + (int)sig_total);
+    uint late0 = (uint)(((p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7) << 3) + (int)sig_total);
 
     subs_buf[idx].code = code_word;
     subs_buf[idx].offset = offset_bytes;
@@ -578,7 +673,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
         int lp6 = late_parts_lane(b46, msb, q);
         int lp7 = late_parts_lane(b47, msb, q);
         uint qsig = sg0 + sg1 + sg2 + sg3 + sg4 + sg5 + sg6 + sg7;
-        uint late = (uint)(8 * (lp0 + lp1 + lp2 + lp3 + lp4 + lp5 + lp6 + lp7) + (int)qsig);
+        uint late = (uint)(((lp0 + lp1 + lp2 + lp3 + lp4 + lp5 + lp6 + lp7) << 3) + (int)qsig);
         if (q < 16) {
             subs_buf[idx].cost[q] = late & 0xffffu;
             subs_buf[idx].err[q] = round16(min(qerr, 60000.0f));
@@ -599,8 +694,8 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
         subs_buf[idx].err[drop_at] = round16(min(full, 60000.0f));
     }
 
-    g_base_word = idx * stride_words;
-    g_byte_pos = 0u;
+    g_word_pos = base_word;
+    g_slot = 0u;
     g_acc = 0u;
     write_lane(l0, e0, quality, pc0);
     write_lane(l1, e1, quality, pc1);
@@ -610,7 +705,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     write_lane(l5, e5, quality, pc5);
     write_lane(l6, e6, quality, pc6);
     write_lane(l7, e7, quality, pc7);
-    if ((g_byte_pos & 3u) != 0u) {
-        payload[g_base_word + (g_byte_pos >> 2u)] = g_acc;
+    if (g_slot != 0u) {
+        payload[g_word_pos] = g_acc;
     }
 }

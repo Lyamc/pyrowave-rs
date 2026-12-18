@@ -59,6 +59,16 @@ static const uint MAX_WORDS = 1024u;
 static const uint Q_PLANES_OFFSET = 16u;
 static const uint Q_PLANES_BITS = 4u;
 
+int mul_i(int a, int b)
+{
+#ifdef PYRO_AMD
+    precise float product = float(a) * float(b);
+    return (int)product;
+#else
+    return a * b;
+#endif
+}
+
 groupshared uint s_pkt[1024];
 groupshared uint s_bank[32];
 groupshared uint s_code[16];
@@ -89,7 +99,7 @@ uint required_size(uint control)
     uint lsbs = control & 0x5555u;
     uint msbs = control & 0xaaaau;
     msbs |= msbs >> 1u;
-    return (uint)(countbits(lsbs) + countbits(msbs)) + q_bits * 8u;
+    return (uint)(countbits(lsbs) + countbits(msbs)) + (q_bits << 3u);
 }
 
 uint quantize_code_word(uint control, int quant)
@@ -131,13 +141,13 @@ uint load_payload_byte(uint idx)
 {
     if (idx >= payload_bytes) return 0u;
     uint word = payload[idx >> 2u];
-    return (word >> ((idx & 3u) * 8u)) & 0xffu;
+    return (word >> ((idx & 3u) << 3u)) & 0xffu;
 }
 
 void pkt_put_byte(uint byteoff, uint val)
 {
     uint wi = byteoff >> 2u;
-    uint sh = (byteoff & 3u) * 8u;
+    uint sh = (byteoff & 3u) << 3u;
     InterlockedOr(s_pkt[wi], (val & 0xffu) << sh);
 }
 
@@ -177,8 +187,8 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     uint sub = lid;
     int lx = (int)(sub & 3u);
     int ly = (int)(sub >> 2u);
-    int x8 = 4 * gx + lx;
-    int y8 = 4 * gy + ly;
+    int x8 = (gx << 2) + lx;
+    int y8 = (gy << 2) + ly;
     bool in_range = (x8 < info.n8x) && (y8 < info.n8y);
     int q = (int)quant_data[block_index];
 
@@ -191,7 +201,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     uint sign_bits = 0u;
     uint bits_meta = 0u;
     if (in_range) {
-        uint si = (uint)(info.off8 + y8 * info.stride8 + x8);
+        uint si = (uint)(info.off8 + mul_i(y8, info.stride8) + x8);
         meta_code = subs_buf[si].code;
         meta_off = subs_buf[si].offset;
         uint idx = (uint)q;
@@ -202,7 +212,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
         cw = quantize_code_word(meta_code, q);
         is_live = (cw & 0xffffu) != 0u;
         plane_bytes = required_size(cw);
-        sign_bits = nb - plane_bytes * 8u;
+        sign_bits = nb - (plane_bytes << 3u);
         bits_meta = (nb != 0u) ? (nb + 24u) : 0u;
     }
     s_code[sub] = cw;
@@ -220,12 +230,12 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     for (int i0 = 0; i0 < 16; i0++) {
         total_bits += s_bits_meta[i0];
     }
-    uint words = (total_bits + 31u) / 32u;
+    uint words = (total_bits + 31u) >> 5u;
     if (words != 0u) words += 2u;
     if (words == 0u) {
         if (lid == 0u) {
-            meta_out[block_index * 2u] = 0u;
-            meta_out[block_index * 2u + 1u] = 0u;
+            meta_out[block_index << 1u] = 0u;
+            meta_out[(block_index << 1u) + 1u] = 0u;
         }
         return;
     }
@@ -236,7 +246,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     GroupMemoryBarrierWithGroupSync();
     if (lid == 0u) {
         uint base;
-        InterlockedAdd(meta_out[count32 * 2u], words, base);
+        InterlockedAdd(meta_out[count32 << 1u], words, base);
         s_base = base;
         s_words = words;
         uint ballot = s_ballot;
@@ -263,11 +273,11 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     }
     if (is_live) {
         uint hdr = (uint)countbits(ballot & ((1u << sub) - 1u));
-        pkt_put_byte(8u + 2u * hdr, cw & 0xffu);
-        pkt_put_byte(8u + 2u * hdr + 1u, (cw >> 8u) & 0xffu);
-        pkt_put_byte(8u + 2u * nsub + hdr, (cw >> 16u) & 0xffu);
+        pkt_put_byte(8u + (hdr << 1u), cw & 0xffu);
+        pkt_put_byte(8u + (hdr << 1u) + 1u, (cw >> 8u) & 0xffu);
+        pkt_put_byte(8u + (nsub << 1u) + hdr, (cw >> 16u) & 0xffu);
         uint in_off = meta_off;
-        uint out_off = 8u + 3u * nsub + plane_excl;
+        uint out_off = 8u + (nsub << 1u) + nsub + plane_excl;
         uint local_sign = sign_excl;
         uint sign_start = local_sign;
         uint sign_bits_acc = 0u;
@@ -312,11 +322,11 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    uint sign_bytes = (total_sign_bits + 7u) / 8u;
-    uint sign_base = 8u + 3u * nsub + total_plane_bytes;
+    uint sign_bytes = (total_sign_bits + 7u) >> 3u;
+    uint sign_base = 8u + (nsub << 1u) + nsub + total_plane_bytes;
     for (uint i3 = lid; i3 < sign_bytes; i3 += 16u) {
         uint word = s_bank[i3 >> 2u];
-        uint byte_v = (word >> ((i3 & 3u) * 8u)) & 0xffu;
+        uint byte_v = (word >> ((i3 & 3u) << 3u)) & 0xffu;
         pkt_put_byte(sign_base + i3, byte_v);
     }
     GroupMemoryBarrierWithGroupSync();
@@ -324,7 +334,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
         bitstream[base_word + w2] = s_pkt[w2];
     }
     if (lid == 0u) {
-        meta_out[block_index * 2u] = base_word;
-        meta_out[block_index * 2u + 1u] = s_words;
+        meta_out[block_index << 1u] = base_word;
+        meta_out[(block_index << 1u) + 1u] = s_words;
     }
 }

@@ -72,12 +72,14 @@ const uint Q_PLANES_BITS = 4u;
 
 shared uint s_pkt[MAX_WORDS];
 shared uint s_bank[32];
-shared uint s_code[16];
-shared uint s_meta_code[16];
-shared uint s_meta_off[16];
-shared uint s_plane_bytes[16];
-shared uint s_sign_bits[16];
-shared uint s_bits_meta[16];
+// Padded to 17 so glslang builds that do not reuse Sub.cost[16]'s array type
+// still emit byte-identical SPIR-V.
+shared uint s_code[17];
+shared uint s_meta_code[17];
+shared uint s_meta_off[17];
+shared uint s_plane_bytes[17];
+shared uint s_sign_bits[17];
+shared uint s_bits_meta[17];
 shared uint s_ballot;
 shared uint s_base;
 shared uint s_words;

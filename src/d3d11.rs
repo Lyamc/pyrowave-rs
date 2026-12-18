@@ -390,6 +390,7 @@ struct DxFull {
     byte_lut: GpuBuf,
     clusters: GpuBuf,
     dwt_jobs: GpuBuf,
+    dwt_scratch: GpuBuf,
     planes_up: *mut c_void,
     meta_stage: *mut c_void,
     dwt_cbs: Vec<GpuBuf>,
@@ -459,7 +460,7 @@ unsafe fn free_dx_full(full: &DxFull) {
     for b in [
         &full.planes, &full.bands, &full.band_infos, &full.subs, &full.payload,
         &full.savings, &full.ops, &full.quant, &full.blocks, &full.bitstream,
-        &full.meta, &full.byte_lut, &full.clusters, &full.dwt_jobs,
+        &full.meta, &full.byte_lut, &full.clusters, &full.dwt_jobs, &full.dwt_scratch,
         &full.quant_cb, &full.analyze_cb, &full.resolve_cb, &full.pack_cb,
     ] {
         destroy_gpu_buf_ref(b);
@@ -601,7 +602,9 @@ unsafe fn prepare_dx_full(
     let byte_lut = make_struct_buf(dev, ctx, plan.lut_bytes.len(), 4, true, false, Some(&plan.lut_bytes))?;
     let clusters = make_struct_buf(dev, ctx, plan.cluster_bytes.len(), 16, true, false, Some(&plan.cluster_bytes))?;
     let dwt_jobs = make_struct_buf(dev, ctx, plan.dwt_job_bytes.len(), 32, true, false, Some(&plan.dwt_job_bytes))?;
-    let meta_stage = match create_staging(dev, meta.bytes + bitstream.bytes) {
+    let (gx0, gy0) = plan.dwt_grids[0];
+    let dwt_scratch_words = 3usize * gx0 as usize * gy0 as usize * 820;
+    let dwt_scratch = match make_struct_buf(dev, ctx, dwt_scratch_words * 4, 4, false, true, None) {
         Ok(v) => v,
         Err(err) => {
             for b in [&planes, &bands, &band_infos, &subs, &payload, &savings, &ops, &quant, &blocks, &bitstream, &meta, &byte_lut, &clusters, &dwt_jobs] {
@@ -611,10 +614,21 @@ unsafe fn prepare_dx_full(
             return Err(err);
         }
     };
+    let meta_stage = match create_staging(dev, meta.bytes + bitstream.bytes) {
+        Ok(v) => v,
+        Err(err) => {
+            for b in [&planes, &bands, &band_infos, &subs, &payload, &savings, &ops, &quant, &blocks, &bitstream, &meta, &byte_lut, &clusters, &dwt_jobs, &dwt_scratch] {
+                destroy_gpu_buf_ref(b);
+            }
+            release(planes_up);
+            return Err(err);
+        }
+    };
     let mut dwt_cbs = Vec::with_capacity(5);
     for level in 0..5u32 {
         let cb = make_zero_cb(dev, ctx, 16)?;
-        let push = DxFullDwtPush { level, pad0: 0, pad1: 0, pad2: 0 };
+        let (gx, gy) = plan.dwt_grids[level as usize];
+        let push = DxFullDwtPush { level, pad0: gx, pad1: gy, pad2: 0 };
         update_cb(ctx, &cb, &push);
         dwt_cbs.push(cb);
     }
@@ -650,6 +664,7 @@ unsafe fn prepare_dx_full(
         byte_lut,
         clusters,
         dwt_jobs,
+        dwt_scratch,
         planes_up,
         meta_stage,
         dwt_cbs,
@@ -751,6 +766,10 @@ unsafe fn encode_full_dx(
         copy_nt(y.as_ptr(), dst, yb);
         copy_nt(u.as_ptr(), dst.add(yb), cb);
         copy_nt(v.as_ptr(), dst.add(yb + cb), cb);
+        let used = yb + 2 * cb;
+        if full.plan.in_bytes > used {
+            std::ptr::write_bytes(dst.add(used), 0, full.plan.in_bytes - used);
+        }
         unmap_buffer(ctx, full.planes_up);
         copy_resource(ctx, full.planes.buffer, full.planes_up);
     }
@@ -766,7 +785,7 @@ unsafe fn encode_full_dx(
         cs_set_srvs(ctx, 0, &[full.planes.srv]);
         cs_set_srvs(ctx, 11, &[full.byte_lut.srv]);
         cs_set_srvs(ctx, 13, &[full.dwt_jobs.srv]);
-        cs_set_uavs(ctx, 0, &[std::ptr::null_mut(), full.bands.uav]);
+        cs_set_uavs(ctx, 0, &[std::ptr::null_mut(), full.bands.uav, full.dwt_scratch.uav]);
         dispatch(ctx, gx, gy, comps);
         cs_set_uavs(ctx, 0, &NULL8);
     }
