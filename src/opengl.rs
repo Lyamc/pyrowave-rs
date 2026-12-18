@@ -8,7 +8,8 @@ use crate::packet::FrameBits;
 use crate::Chroma;
 
 use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_void};
+#[allow(unused_imports)]
+use std::os::raw::{c_char, c_int, c_void};
 
 pub const GL_MAJOR: i32 = 4;
 pub const GL_MINOR: i32 = 3;
