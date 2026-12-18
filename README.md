@@ -12,6 +12,7 @@ Synthetic 4:2:0 frame, release builds with `-C target-feature=+fma`, 200+ frames
 
 | Backend | 720p ms | 1080p ms | CPU % | RAM MB | GPU % | VRAM MB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| PyroWave (upstream Vulkan) | 0.48 | 0.79 | 1.1 | 194.1 | 24.5 | 86.1 |
 | Vulkan | 1.11 | 1.52 | 3.1 | 79.6 | 48.1 | 60.8 |
 | Direct3D 11 | 1.16 | 1.56 | 3.6 | 68.5 | 48.0 | 98.2 |
 | OpenGL 4.3 | 2.05 | 2.48 | 5.9 | 192.0 | 49.1 | 72.4 |
@@ -21,6 +22,7 @@ Synthetic 4:2:0 frame, release builds with `-C target-feature=+fma`, 200+ frames
 
 | Backend | 720p ms | 1080p ms | CPU % | RAM MB | GPU % | VRAM MB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| PyroWave (upstream Vulkan) | 0.51 | 0.95 | 2.0 | 286.9 | 68.5 | 67.0 |
 | Vulkan | 0.80 | 1.51 | 6.1 | 197.2 | 76.3 | 60.0 |
 | OpenGL 4.3 | 1.00 | 1.81 | 6.2 | 305.5 | 76.5 | 71.0 |
 | CPU | 16.72 | 36.85 | 6.2 | 46.8 | 0 | 0 |
@@ -29,9 +31,11 @@ Synthetic 4:2:0 frame, release builds with `-C target-feature=+fma`, 200+ frames
 
 | Backend | 720p ms | 1080p ms | CPU % | RAM MB | GPU % | VRAM MB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| PyroWave (upstream Vulkan) | n/a | n/a | n/a | n/a | n/a | n/a |
 | Direct3D 11 | 15.42 | 32.95 | 0.04 | 71.7 | n/a | n/a |
 | OpenGL 4.3 | 33.75 | 76.96 | 3.1 | 70.1 | 0 | 0 |
 | CPU | 33.80 | 76.99 | 3.1 | 49.3 | 0 | 0 |
 
 - GPU backends synchronize per frame, so they still use about one CPU core (OpenGL's driver uses up to about two); the poor machine's legacy Direct3D 11 driver sleeps instead (0.04%). Also, HYTE GPU numbers were measured as-is while ComfyUI was using about 98% of the GPU.
+- PyroWave rows are the upstream Themaister/pyrowave `a0d2e71` Vulkan build; it cannot run on the poor machine's GPU.
 - The poor machine's legacy WDDM 1.3 driver exposes no GPU performance counters and ADL Overdrive is unsupported, so its Direct3D GPU usage/VRAM are unavailable. Its OpenGL driver exposes only 8 SSBO bindings, so OpenGL uses the CPU fallback.
