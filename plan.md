@@ -21,7 +21,10 @@ third-party crates.
 - Packet bytes are bit-identical across CPU and every available GPU backend.
 - `rdo_dwt::forward_level_into` keeps the shipped lift order: `f32x2` pairs,
   fp16 rounding at the shared store, and contracted `f32::mul_add`/FMA. Do not
-  widen or reorder that lift.
+  widen or reorder that lift. Runtime-detected F16C pair conversion and AVX
+  8-wide quant error accumulation are guarded fast paths with scalar fallbacks;
+  they preserve the same per-lane operation order, and the SWAR quant payload
+  bit transpose matches the scalar bit loop. Unit tests cover those paths.
 - `f32_to_f16` is deterministic round-to-nearest-even in every DWT and quant
   shader; `f16_to_f32` is exact on both sides. Vulkan and OpenGL use software
   fp16 code; AMD Direct3D uses hardware `f32tof16` with a deterministic RNE

@@ -36,7 +36,7 @@ Windows, Intel Core i9-13900K, GeForce RTX 3060.
 | pyrowave-rs, Vulkan | 0.64 ms | 1.18 ms |
 | pyrowave-rs, Direct3D 11 | 0.71 ms | 1.23 ms |
 | pyrowave-rs, OpenGL 4.3 | 1.04 ms | 2.07 ms |
-| pyrowave-rs, CPU | 109.6 ms | 236.0 ms |
+| pyrowave-rs, CPU | 14.5 ms | 31.6 ms |
 
 Per-frame distribution from the same three HYTE runs (min / p50 / p95, ms):
 
@@ -45,7 +45,7 @@ Per-frame distribution from the same three HYTE runs (min / p50 / p95, ms):
 | pyrowave-rs, Vulkan | 0.60 / 0.62 / 0.69 | 1.08 / 1.16 / 1.35 |
 | pyrowave-rs, Direct3D 11 | 0.62 / 0.68 / 0.84 | 1.10 / 1.19 / 1.45 |
 | pyrowave-rs, OpenGL 4.3 | 0.96 / 1.01 / 1.16 | 1.92 / 2.04 / 2.26 |
-| pyrowave-rs, CPU | 103.6 / 109.2 / 111.3 | 223.5 / 236.3 / 240.1 |
+| pyrowave-rs, CPU | 14.1 / 14.5 / 14.8 | 30.9 / 31.5 / 32.5 |
 
 Upstream stays under a millisecond because the encode is a GPU dispatch. pyrowave-rs runs the full DWT, quantization, rate-control, and pack pipeline on the GPU for Vulkan, OpenGL 4.3, and Direct3D 11. The deterministic software fp16/log2 arithmetic used for exact cross-backend parity costs a little GPU time compared with the earlier hardware-approximate shaders; on HYTE Direct3D 11 trails Vulkan by roughly 0.05–0.1 ms and OpenGL 4.3 by roughly 0.4–0.9 ms. The CPU backend runs the pipeline on the host. All four Rust backends wrote the same packet size for a given resolution: 172,760 bytes at 720p and 388,676 bytes at 1080p.
 
@@ -58,7 +58,11 @@ All four Rust backends reached 200 frames before the 60 second cap in the HYTE r
   chroma modes, and `encode_pair`.
 - The lift order in `rdo_dwt::forward_level_into` is intentionally fixed:
   `f32x2` pairs, fp16 rounding at shared stores, and contracted FMA. Do not
-  widen or reorder it.
+  widen or reorder it. CPU fast paths use runtime-detected F16C pair
+  conversion and AVX 8-wide quant error accumulation while preserving the
+  scalar per-lane operation order and falling back to scalar code on hosts
+  without those features; the quant payload uses an equivalent 8x8 bit
+  transpose. Tests cover the conversions, quant error path, and bit packer.
 - `f32_to_f16` is deterministic round-to-nearest-even in every DWT and quant
   shader; `f16_to_f32` is exact. Vulkan and OpenGL use software fp16 code; the
   AMD Direct3D path uses hardware `f32tof16` with a deterministic RNE fix and

@@ -3,10 +3,12 @@
 //! (`wavelet_quant.comp`, `analyze_rate_control.comp`, `analyze_rate_control_finalize.comp`,
 //! `resolve_rate_control.comp`, `block_packing.comp`), not `tools/golden`.
 
-use std::simd::Simd;
+use std::simd::prelude::*;
 
 use crate::packet::{BlockMeta, FrameBits};
-use crate::rdo_dwt::{f16_to_f32, f32_to_f16, forward_level_into, plane_from_u8_into};
+use crate::rdo_dwt::{
+    forward_level_into_rounded, plane_from_u8_into_rounded, round16_f32,
+};
 use crate::rdo_scale::distortion_scale;
 use crate::Chroma;
 
@@ -106,7 +108,7 @@ impl LevelWave for CpuWave {
         dc: bool,
         out: &mut [Vec<f32>; 4],
     ) -> Result<(), String> {
-        forward_level_into(src, res_w, res_h, aligned_w, aligned_h, dc, out);
+        forward_level_into_rounded(src, res_w, res_h, aligned_w, aligned_h, dc, out);
         Ok(())
     }
 
@@ -132,7 +134,7 @@ impl LevelWave for CpuWave {
         dc: bool,
         out: &mut [Vec<f32>; 4],
     ) -> Result<(), String> {
-        forward_level_into(src, res_w, res_h, aligned_w, aligned_h, dc, out);
+        forward_level_into_rounded(src, res_w, res_h, aligned_w, aligned_h, dc, out);
         Ok(())
     }
 }
@@ -170,7 +172,7 @@ pub fn encode_frame(
     sequence: u32,
 ) -> Result<FrameBits, String> {
     encode_scratch(scratch, y, u, v, width, height, chroma, target, sequence, |src, rw, rh, alw, alh, dc, out| {
-        forward_level_into(src, rw, rh, alw, alh, dc, out);
+        forward_level_into_rounded(src, rw, rh, alw, alh, dc, out);
         Ok(())
     })
 }
@@ -256,9 +258,9 @@ pub fn prepare_planes(
     if y.len() < width as usize * height as usize || u.len() < cw * ch || v.len() < cw * ch {
         return Err("plane is short".into());
     }
-    plane_from_u8_into(y, width as usize * height as usize, &mut scratch.y);
-    plane_from_u8_into(u, cw * ch, &mut scratch.u);
-    plane_from_u8_into(v, cw * ch, &mut scratch.v);
+    plane_from_u8_into_rounded(y, width as usize * height as usize, &mut scratch.y);
+    plane_from_u8_into_rounded(u, cw * ch, &mut scratch.u);
+    plane_from_u8_into_rounded(v, cw * ch, &mut scratch.v);
     Ok(())
 }
 
@@ -398,7 +400,7 @@ pub fn encode_stored(
     }
 
     let mut subs = vec![Sub::empty(); count8];
-    let mut payload: Vec<u8> = Vec::new();
+    let mut payload: Vec<u8> = Vec::with_capacity(count8.saturating_mul(32));
     for band in &bands {
         let qr = pushed_quant_resolution(band.level as i32, band.component as i32, band.band as i32);
         let scale = distortion_scale(!chroma_444, band.level, band.component, band.band);
@@ -460,6 +462,106 @@ mod tests {
         .expect("schedule");
         assert_eq!(calls, 13);
         assert!(saw_dc);
+    }
+
+    #[test]
+    fn push_lane_bits_matches_scalar() {
+        let mut state = 0x1234_5678u32;
+        for iters in 0..=30i32 {
+            for _ in 0..16 {
+                let mut abs_i = [0i32; 8];
+                for v in abs_i.iter_mut() {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *v = (state >> 1) as i32;
+                }
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let sign = (state >> 8) & 0xff;
+                let mut payload = Vec::with_capacity(264);
+                push_lane_bits(&mut payload, &abs_i, sign, iters);
+                let mut want = vec![sign as u8];
+                let mut qbit = iters - 1;
+                while qbit >= 0 {
+                    let mut byte = 0u32;
+                    for i in 0..8 {
+                        byte |= ((abs_i[i] as u32 >> qbit) & 1) << i;
+                    }
+                    want.push(byte as u8);
+                    qbit -= 1;
+                }
+                assert_eq!(payload, want, "iters={iters}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn square_error_avx_matches_scalar() {
+        if !avx_cached() {
+            return;
+        }
+        let mut state = 0x9e37_79b9u32;
+        for _ in 0..64 {
+            let mut lanes = [LaneQ::zero(); 8];
+            for lane in lanes.iter_mut() {
+                for t in lane.tex.iter_mut() {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let mag = ((state & 0xffff) as f32) / 64.0;
+                    let neg = (state & 0x8000_0000) != 0;
+                    *t = if neg { -mag } else { mag };
+                }
+            }
+            let mut cols = [[0.0f32; 8]; 8];
+            for t in 0..8 {
+                for lane in 0..8 {
+                    cols[t][lane] = lanes[lane].tex[t].abs();
+                }
+            }
+            let dist = 0.75f32;
+            let inv_q2 = 0.003f32;
+            for q in 0..=8 {
+                let two_neg = pow2i(-q);
+                let two_pos = pow2i(q);
+                let (se, sig) = unsafe {
+                    square_error_avx(&cols, two_neg, two_pos, dist, inv_q2)
+                };
+                let mut want_se = [0.0f32; 8];
+                let mut want_sig = 0u32;
+                for lane in 0..8 {
+                    let (e, s) = square_error(&lanes[lane], two_neg, two_pos, dist, inv_q2);
+                    want_se[lane] = e;
+                    want_sig += s;
+                }
+                assert_eq!(
+                    tree8_lanes(se).to_bits(),
+                    tree8_lanes(want_se).to_bits(),
+                    "q={q}"
+                );
+                assert_eq!(sig, want_sig, "q={q}");
+            }
+            let msb = 8i32;
+            let mut q_err = [0.0f32; 32];
+            let mut q_sig = [0u32; 32];
+            unsafe {
+                square_error_qs_avx(&cols, msb, dist, inv_q2, &mut q_err, &mut q_sig);
+            }
+            for q in 1..=msb as usize {
+                let two_neg = pow2i(-(q as i32));
+                let two_pos = pow2i(q as i32);
+                let mut want_se = [0.0f32; 8];
+                let mut want_sig = 0u32;
+                for lane in 0..8 {
+                    let (e, s) = square_error(&lanes[lane], two_neg, two_pos, dist, inv_q2);
+                    want_se[lane] = e;
+                    want_sig += s;
+                }
+                assert_eq!(
+                    q_err[q].to_bits(),
+                    tree8_lanes(want_se).to_bits(),
+                    "qs q={q}"
+                );
+                assert_eq!(q_sig[q], want_sig, "qs q={q}");
+            }
+        }
     }
 }
 
@@ -535,113 +637,354 @@ fn texel(band: &Band, x: i32, y: i32) -> f32 {
     }
 }
 
-fn cluster_add_f(v: &mut [f32; 8]) {
-    for shift in [1usize, 2, 4] {
-        let old = *v;
-        for lane in 0..8 {
-            v[lane] += old[lane ^ shift];
-        }
-    }
-}
-
-fn cluster_max(v: &mut [f32; 8]) {
-    for shift in [1usize, 2, 4] {
-        let old = *v;
-        for lane in 0..8 {
-            v[lane] = v[lane].max(old[lane ^ shift]);
-        }
-    }
-}
-
-fn scan8(v: &mut [i32; 8]) {
-    for shift in [1usize, 2, 4] {
-        let old = *v;
-        for lane in 0..8 {
-            if lane >= shift {
-                v[lane] += old[lane - shift];
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct LaneQ {
-    tex: [[f32; 4]; 2],
-    abs_i: [[i32; 4]; 2],
+    tex: [f32; 8],
+    abs_i: [i32; 8],
 }
 
 impl LaneQ {
     fn zero() -> Self {
-        Self { tex: [[0.0; 4]; 2], abs_i: [[0; 4]; 2] }
+        Self { tex: [0.0; 8], abs_i: [0; 8] }
     }
 }
 
 fn lane_texels(band: &Band, x0: i32, y0: i32, qr: f32) -> (LaneQ, f32) {
-    let mut samples = [0.0f32; 8];
-    let mut n = 0usize;
-    for dx in [0i32, 2] {
-        samples[n] = texel(band, x0 + dx, y0);
-        samples[n + 1] = texel(band, x0 + dx, y0 + 1);
-        samples[n + 2] = texel(band, x0 + dx + 1, y0);
-        samples[n + 3] = texel(band, x0 + dx + 1, y0 + 1);
-        n += 4;
-    }
-    let scaled = (Simd::<f32, 8>::from_array(samples) * Simd::splat(qr)).to_array();
-    let mut lane = LaneQ::zero();
-    let mut max_abs = 0.0f32;
-    for part in 0..2 {
-        for i in 0..4 {
-            let s = scaled[part * 4 + i];
-            lane.tex[part][i] = s;
-            max_abs = max_abs.max(s.abs());
-            // ivec4(float) truncates toward zero before abs.
-            lane.abs_i[part][i] = (s as i32).abs();
+    let samples = if x0 >= 0 && y0 >= 0 && x0 + 4 <= band.w && y0 + 2 <= band.h {
+        let base = (y0 * band.w + x0) as usize;
+        let w = band.w as usize;
+        let r0 = &band.pixels[base..base + 4];
+        let r1 = &band.pixels[base + w..base + w + 4];
+        [r0[0], r1[0], r0[1], r1[1], r0[2], r1[2], r0[3], r1[3]]
+    } else {
+        let mut samples = [0.0f32; 8];
+        let mut n = 0usize;
+        for dx in [0i32, 2] {
+            samples[n] = texel(band, x0 + dx, y0);
+            samples[n + 1] = texel(band, x0 + dx, y0 + 1);
+            samples[n + 2] = texel(band, x0 + dx + 1, y0);
+            samples[n + 3] = texel(band, x0 + dx + 1, y0 + 1);
+            n += 4;
         }
+        samples
+    };
+    let scaled = Simd::<f32, 8>::from_array(samples) * Simd::splat(qr);
+    let flat = scaled.to_array();
+    let mut max_abs = 0.0f32;
+    for s in flat {
+        max_abs = max_abs.max(s.abs());
     }
-    (lane, max_abs)
+    (LaneQ { tex: flat, abs_i: [0; 8] }, max_abs)
 }
 
 fn scale_lane(lane: &mut LaneQ, quant_scale: f32) -> f32 {
-    let flat = [
-        lane.tex[0][0],
-        lane.tex[0][1],
-        lane.tex[0][2],
-        lane.tex[0][3],
-        lane.tex[1][0],
-        lane.tex[1][1],
-        lane.tex[1][2],
-        lane.tex[1][3],
-    ];
-    let scaled = (Simd::<f32, 8>::from_array(flat) * Simd::splat(quant_scale)).to_array();
+    let scaled = Simd::<f32, 8>::from_array(lane.tex) * Simd::splat(quant_scale);
+    let flat = scaled.to_array();
+    lane.tex = flat;
+    // ivec4(float) truncates toward zero before abs.
+    lane.abs_i = scaled.cast::<i32>().abs().to_array();
     let mut max_abs = 0.0f32;
-    for part in 0..2 {
-        for i in 0..4 {
-            let s = scaled[part * 4 + i];
-            lane.tex[part][i] = s;
-            lane.abs_i[part][i] = (s as i32).abs();
-            max_abs = max_abs.max(s.abs());
-        }
+    for s in flat {
+        max_abs = max_abs.max(s.abs());
     }
     max_abs
 }
 
-fn square_error(lane: &LaneQ, q: i32, dist_scale: f32, inv_q2: f32) -> (f32, u32) {
+#[inline]
+fn pow2i(e: i32) -> f32 {
+    f32::from_bits(((127 + e) as u32) << 23)
+}
+
+/// Squared quantization error for one lane, matching the shader's floor/trunc
+/// rounding sequence and sequential texel accumulation. This is the scalar
+/// fallback and the reference for the AVX path.
+#[inline]
+fn square_error(
+    lane: &LaneQ,
+    two_neg: f32,
+    two_pos: f32,
+    dist_scale: f32,
+    inv_q2: f32,
+) -> (f32, u32) {
     let mut err = 0.0f32;
     let mut sig = 0u32;
-    for part in 0..2 {
-        for i in 0..4 {
-            let a = lane.tex[part][i].abs();
-            let mut iv = (a * 2.0f32.powi(-q)).floor();
-            if iv != 0.0 {
-                sig += 1;
-                iv += 0.5;
-            }
-            iv = (iv * 2.0f32.powi(q)).trunc();
-            let d = a - iv;
-            err += d * d;
+    for &t in lane.tex.iter() {
+        let a = t.abs();
+        let mut iv = (a * two_neg).floor();
+        if iv != 0.0 {
+            sig += 1;
+            iv += 0.5;
         }
+        iv = (iv * two_pos).trunc();
+        let d = a - iv;
+        err += d * d;
     }
     (err * dist_scale * inv_q2, sig)
+}
+
+fn tree8_lanes(v: [f32; 8]) -> f32 {
+    ((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + (v[6] + v[7]))
+}
+
+#[inline]
+fn tree16_f32(v: &[f32; 16]) -> f32 {
+    let a0 = v[0] + v[1];
+    let a1 = v[2] + v[3];
+    let a2 = v[4] + v[5];
+    let a3 = v[6] + v[7];
+    let a4 = v[8] + v[9];
+    let a5 = v[10] + v[11];
+    let a6 = v[12] + v[13];
+    let a7 = v[14] + v[15];
+    let b0 = a0 + a1;
+    let b1 = a2 + a3;
+    let b2 = a4 + a5;
+    let b3 = a6 + a7;
+    (b0 + b1) + (b2 + b3)
+}
+
+#[inline]
+fn tree16_u32(v: &[u32; 16]) -> u32 {
+    let a0 = v[0].wrapping_add(v[1]);
+    let a1 = v[2].wrapping_add(v[3]);
+    let a2 = v[4].wrapping_add(v[5]);
+    let a3 = v[6].wrapping_add(v[7]);
+    let a4 = v[8].wrapping_add(v[9]);
+    let a5 = v[10].wrapping_add(v[11]);
+    let a6 = v[12].wrapping_add(v[13]);
+    let a7 = v[14].wrapping_add(v[15]);
+    let b0 = a0.wrapping_add(a1);
+    let b1 = a2.wrapping_add(a3);
+    let b2 = a4.wrapping_add(a5);
+    let b3 = a6.wrapping_add(a7);
+    b0.wrapping_add(b1).wrapping_add(b2.wrapping_add(b3))
+}
+
+#[inline(always)]
+fn transpose8(mut x: u64) -> u64 {
+    let t = (x ^ (x >> 7)) & 0x00AA00AA00AA00AA;
+    x ^= t ^ (t << 7);
+    let t = (x ^ (x >> 14)) & 0x0000CCCC0000CCCC;
+    x ^= t ^ (t << 14);
+    let t = (x ^ (x >> 28)) & 0x00000000F0F0F0F0;
+    x ^= t ^ (t << 28);
+    x
+}
+
+/// Emit one lane's sign byte and significant-plane bytes. The plane bytes are
+/// the bit transpose of the eight truncated magnitudes, matching the scalar
+/// `qbit` loop bit for bit.
+#[inline]
+fn push_lane_bits(payload: &mut Vec<u8>, abs_i: &[i32; 8], sign: u32, iters: i32) {
+    let n = iters.max(0) as usize;
+    if n <= 8 {
+        if n == 0 {
+            payload.push(sign as u8);
+            return;
+        }
+        let a = abs_i;
+        let x = ((a[0] as u32 & 0xff) as u64)
+            | (((a[1] as u32 & 0xff) as u64) << 8)
+            | (((a[2] as u32 & 0xff) as u64) << 16)
+            | (((a[3] as u32 & 0xff) as u64) << 24)
+            | (((a[4] as u32 & 0xff) as u64) << 32)
+            | (((a[5] as u32 & 0xff) as u64) << 40)
+            | (((a[6] as u32 & 0xff) as u64) << 48)
+            | (((a[7] as u32 & 0xff) as u64) << 56);
+        let x = transpose8(x);
+        let word = x.swap_bytes() >> ((8 - n) * 8);
+        let len = payload.len();
+        // The caller reserved room for eight lanes of up to 31 bytes each.
+        unsafe {
+            let dst = payload.as_mut_ptr().add(len);
+            *dst = sign as u8;
+            (dst.add(1) as *mut u64).write_unaligned(word);
+            payload.set_len(len + 1 + n);
+        }
+        return;
+    }
+    if n > 32 {
+        payload.push(sign as u8);
+        let mut qbit = iters - 1;
+        while qbit >= 0 {
+            let mut byte = 0u32;
+            for i in 0..8 {
+                byte |= bex(abs_i[i] as u32, qbit, 1) << i;
+            }
+            payload.push(byte as u8);
+            qbit -= 1;
+        }
+        return;
+    }
+    let mut buf = [0u8; 33];
+    buf[0] = sign as u8;
+    let chunks = (n + 7) / 8;
+    let mut at = 1usize;
+    let mut c = chunks;
+    while c > 0 {
+        c -= 1;
+        let shift = 8 * c;
+        let mut x = 0u64;
+        for i in 0..8 {
+            let v = (abs_i[i] as u32) >> shift;
+            x |= ((v & 0xff) as u64) << (8 * i);
+        }
+        let x = transpose8(x);
+        let bits = (n - shift).min(8);
+        let shifted = x << ((8 - bits) * 8);
+        let bytes = shifted.to_be_bytes();
+        buf[at..at + bits].copy_from_slice(&bytes[..bits]);
+        at += bits;
+    }
+    payload.extend_from_slice(&buf[..1 + n]);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn avx_cached() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static FLAG: AtomicU8 = AtomicU8::new(0);
+    match FLAG.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::is_x86_feature_detected!("avx");
+            FLAG.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+#[inline]
+unsafe fn square_error_avx(
+    cols: &[[f32; 8]; 8],
+    two_neg: f32,
+    two_pos: f32,
+    dist_scale: f32,
+    inv_q2: f32,
+) -> ([f32; 8], u32) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_blendv_ps, _mm256_cmp_ps, _mm256_floor_ps, _mm256_loadu_ps,
+        _mm256_movemask_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps,
+        _mm256_round_ps, _mm256_sub_ps, _CMP_NEQ_OQ, _MM_FROUND_NO_EXC, _MM_FROUND_TO_ZERO,
+    };
+    let tn = _mm256_set1_ps(two_neg);
+    let tp = _mm256_set1_ps(two_pos);
+    let zero = _mm256_setzero_ps();
+    let half = _mm256_set1_ps(0.5);
+    let mut err = zero;
+    let mut sig = 0u32;
+    for t in 0..8 {
+        let a = _mm256_loadu_ps(cols[t].as_ptr());
+        let flo = _mm256_floor_ps(_mm256_mul_ps(a, tn));
+        let nz = _mm256_cmp_ps::<_CMP_NEQ_OQ>(flo, zero);
+        sig += (_mm256_movemask_ps(nz) as u32).count_ones();
+        let flo = _mm256_blendv_ps(flo, _mm256_add_ps(flo, half), nz);
+        let qv =
+            _mm256_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(flo, tp));
+        let d = _mm256_sub_ps(a, qv);
+        let e = _mm256_mul_ps(d, d);
+        err = _mm256_add_ps(err, e);
+    }
+    let scaled = _mm256_mul_ps(
+        _mm256_mul_ps(err, _mm256_set1_ps(dist_scale)),
+        _mm256_set1_ps(inv_q2),
+    );
+    let mut out = [0.0f32; 8];
+    _mm256_storeu_ps(out.as_mut_ptr(), scaled);
+    (out, sig)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn square_error_qs_avx(
+    cols: &[[f32; 8]; 8],
+    msb: i32,
+    dist_scale: f32,
+    inv_q2: f32,
+    out_err: &mut [f32; 32],
+    out_sig: &mut [u32; 32],
+) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_blendv_ps, _mm256_cmp_ps, _mm256_floor_ps, _mm256_loadu_ps,
+        _mm256_movemask_ps, _mm256_mul_ps, _mm256_round_ps, _mm256_set1_ps, _mm256_setzero_ps,
+        _mm256_storeu_ps, _mm256_sub_ps, _CMP_NEQ_OQ, _MM_FROUND_NO_EXC, _MM_FROUND_TO_ZERO,
+    };
+    let zero = _mm256_setzero_ps();
+    let half = _mm256_set1_ps(0.5);
+    let vdist = _mm256_set1_ps(dist_scale);
+    let vinv = _mm256_set1_ps(inv_q2);
+    for q in 1..=msb as usize {
+        let two_neg = f32::from_bits(((127 - q as i32) as u32) << 23);
+        let two_pos = f32::from_bits(((127 + q as i32) as u32) << 23);
+        let tn = _mm256_set1_ps(two_neg);
+        let tp = _mm256_set1_ps(two_pos);
+        let mut err = zero;
+        let mut sig = 0u32;
+        for t in 0..8 {
+            let a = _mm256_loadu_ps(cols[t].as_ptr());
+            let flo = _mm256_floor_ps(_mm256_mul_ps(a, tn));
+            let nz = _mm256_cmp_ps::<_CMP_NEQ_OQ>(flo, zero);
+            sig += (_mm256_movemask_ps(nz) as u32).count_ones();
+            let flo = _mm256_blendv_ps(flo, _mm256_add_ps(flo, half), nz);
+            let qv =
+                _mm256_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(flo, tp));
+            let d = _mm256_sub_ps(a, qv);
+            let e = _mm256_mul_ps(d, d);
+            err = _mm256_add_ps(err, e);
+        }
+        let scaled = _mm256_mul_ps(_mm256_mul_ps(err, vdist), vinv);
+        let mut lanes = [0.0f32; 8];
+        _mm256_storeu_ps(lanes.as_mut_ptr(), scaled);
+        out_err[q] = tree8_lanes(lanes);
+        out_sig[q] = sig;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+#[inline]
+unsafe fn full_error_avx(cols: &[[f32; 8]; 8], inv_q2: f32) -> [f32; 8] {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps,
+    };
+    let mut err = _mm256_set1_ps(0.0);
+    for t in 0..8 {
+        let a = _mm256_loadu_ps(cols[t].as_ptr());
+        err = _mm256_add_ps(err, _mm256_mul_ps(a, a));
+    }
+    let scaled = _mm256_mul_ps(err, _mm256_set1_ps(inv_q2));
+    let mut out = [0.0f32; 8];
+    _mm256_storeu_ps(out.as_mut_ptr(), scaled);
+    out
+}
+
+fn square_error_all(
+    lanes: &[LaneQ; 8],
+    cols: &[[f32; 8]; 8],
+    use_avx: bool,
+    two_neg: f32,
+    two_pos: f32,
+    dist_scale: f32,
+    inv_q2: f32,
+) -> (f32, u32) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx {
+        let (se, sg) = unsafe {
+            square_error_avx(cols, two_neg, two_pos, dist_scale, inv_q2)
+        };
+        return (tree8_lanes(se), sg);
+    }
+    let _ = (cols, use_avx);
+    let mut se = [0.0f32; 8];
+    let mut sg = 0u32;
+    for lane in 0..8 {
+        let (e, s) = square_error(&lanes[lane], two_neg, two_pos, dist_scale, inv_q2);
+        se[lane] = e;
+        sg += s;
+    }
+    (tree8_lanes(se), sg)
 }
 
 fn quant_band(band: &Band, qr: f32, dist_scale: f32, subs: &mut [Sub], payload: &mut Vec<u8>) {
@@ -649,6 +992,10 @@ fn quant_band(band: &Band, qr: f32, dist_scale: f32, subs: &mut [Sub], payload: 
     let ny = (band.h + 31) / 32;
     let n8x = (band.w + 7) / 8;
     let n8y = (band.h + 7) / 8;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx = avx_cached();
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx = false;
     for gy in 0..ny {
         for gx in 0..nx {
             for cluster in 0..16 {
@@ -661,7 +1008,7 @@ fn quant_band(band: &Band, qr: f32, dist_scale: f32, subs: &mut [Sub], payload: 
                 }
                 let index = band.off8 + (block_y * band.stride8 + block_x) as usize;
                 let mut lanes = [LaneQ::zero(); 8];
-                let mut max_sub = [0.0f32; 8];
+                let mut max_wave = 0.0f32;
                 for lane in 0..8u32 {
                     let (lx, ly) = {
                         let index = lane << 3;
@@ -672,11 +1019,9 @@ fn quant_band(band: &Band, qr: f32, dist_scale: f32, subs: &mut [Sub], payload: 
                     let x0 = gx * 32 + bx * 8 + lx;
                     let y0 = gy * 32 + by * 8 + ly;
                     let (lq, m) = lane_texels(band, x0, y0, qr);
-                    max_sub[lane as usize] = m;
+                    max_wave = max_wave.max(m);
                     lanes[lane as usize] = lq;
                 }
-                cluster_max(&mut max_sub);
-                let max_wave = max_sub[0];
                 let (quant_code, quant_scale) = if max_wave < 1.0 {
                     (IDENTITY_CODE, 1.0f32)
                 } else {
@@ -691,11 +1036,7 @@ fn quant_band(band: &Band, qr: f32, dist_scale: f32, subs: &mut [Sub], payload: 
                 for lane in 0..8 {
                     sub_max[lane] = scale_lane(&mut lanes[lane], quant_scale);
                 }
-                let mut scaled_max = max_wave * quant_scale;
-                // max_wave was the cluster max before the scale; scaling is uniform.
-                let _ = scaled_max;
-                scaled_max = max_wave * quant_scale;
-                let max_abs = scaled_max as i32;
+                let max_abs = (max_wave * quant_scale) as i32;
                 if max_abs == 0 {
                     subs[index] = Sub::empty();
                     continue;
@@ -704,16 +1045,36 @@ fn quant_band(band: &Band, qr: f32, dist_scale: f32, subs: &mut [Sub], payload: 
                 let overall = qr * quant_scale;
                 let inv_q = 1.0 / overall;
                 let inv_q2 = inv_q * inv_q;
+                let mut sub_i = [0i32; 8];
+                for lane in 0..8 {
+                    sub_i[lane] = sub_max[lane] as i32;
+                }
+                let mut sig0 = 0u32;
+                let mut cols_abs = [[0.0f32; 8]; 8];
+                if use_avx {
+                    let one = Simd::<f32, 8>::splat(1.0);
+                    for t in 0..8 {
+                        let v = Simd::<f32, 8>::from_array([
+                            lanes[0].tex[t],
+                            lanes[1].tex[t],
+                            lanes[2].tex[t],
+                            lanes[3].tex[t],
+                            lanes[4].tex[t],
+                            lanes[5].tex[t],
+                            lanes[6].tex[t],
+                            lanes[7].tex[t],
+                        ])
+                        .abs();
+                        cols_abs[t] = v.to_array();
+                        sig0 += v.simd_ge(one).to_bitmask().count_ones() as u32;
+                    }
+                }
                 let mut early = [0i32; 8];
                 let mut plane_code = [0u32; 8];
-                let mut block4 = [0i32; 8];
-                for lane in 0..8 {
-                    block4[lane] = sub_max[lane] as i32;
-                }
                 // quality planes and msb are functions of the cluster max, identical on every lane.
                 let quality = if msb >= 3 { msb - 2 } else { 0 };
                 for lane in 0..8 {
-                    let mut b4 = block4[lane] >> 0;
+                    let mut b4 = sub_i[lane];
                     let mut cost = if b4 > 0 { 1 } else { 0 };
                     if msb >= 3 {
                         cost = quality + 1;
@@ -723,31 +1084,23 @@ fn quant_band(band: &Band, qr: f32, dist_scale: f32, subs: &mut [Sub], payload: 
                     plane_code[lane] = pc as u32;
                     cost += pc;
                     early[lane] = cost;
-                    block4[lane] = b4;
                 }
-                let mut sig = [0u32; 8];
-                let mut err0 = [0.0f32; 8];
-                for lane in 0..8 {
-                    let (e, s) = square_error(&lanes[lane], 0, dist_scale, inv_q2);
-                    err0[lane] = e;
-                    sig[lane] = s;
-                }
-                cluster_add_u(&mut sig);
-                let late0 = {
-                    let mut parts = [0i32; 8];
+                // q=0 error is never stored; only the significant-count total is used.
+                if !use_avx {
                     for lane in 0..8 {
-                        parts[lane] = (early[lane] - 1).max(0);
+                        for &t in lanes[lane].tex.iter() {
+                            if t.abs() >= 1.0 {
+                                sig0 += 1;
+                            }
+                        }
                     }
-                    cluster_add_i(&mut parts);
-                    8 * parts[0] + sig[0] as i32
-                };
-                let mut scan = early;
-                scan8(&mut scan);
-                let total = scan[7];
-                let base = payload.len() as u32;
-                for lane in 0..8 {
-                    scan[lane] -= early[lane];
                 }
+                let mut parts_sum = 0i32;
+                for lane in 0..8 {
+                    parts_sum += (early[lane] - 1).max(0);
+                }
+                let late0 = 8 * parts_sum + sig0 as i32;
+                let base = payload.len() as u32;
                 let mut merged = [0u32; 8];
                 for lane in 0..8 {
                     merged[lane] = plane_code[lane] << (lane * 2);
@@ -767,36 +1120,38 @@ fn quant_band(band: &Band, qr: f32, dist_scale: f32, subs: &mut [Sub], payload: 
                 subs[index].cost[0] = late0 as u16;
                 subs[index].err[0] = 0.0;
 
-                for q in 1..=msb {
-                    let mut se = [0.0f32; 8];
-                    let mut sg = [0u32; 8];
-                    let mut late_parts = [0i32; 8];
-                    for lane in 0..8 {
-                        let (e, s) = square_error(&lanes[lane], q, dist_scale, inv_q2);
-                        se[lane] = e;
-                        sg[lane] = s;
-                        let mut b4 = (sub_max[lane] as i32) >> q;
-                        let mut cost = if b4 > 0 { 1 } else { 0 };
-                        let mut m = msb - q;
-                        if m >= 3 {
-                            let qp = m - 2;
-                            cost = qp + 1;
-                            b4 >>= qp;
-                            m = find_msb(b4);
-                        } else {
-                            m = find_msb(b4);
-                        }
-                        cost += m + 1;
-                        late_parts[lane] = (cost - 1).max(0);
-                        let _ = cost;
+                let mut q_err = [0.0f32; 32];
+                let mut q_sig = [0u32; 32];
+                if use_avx {
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        square_error_qs_avx(
+                            &cols_abs,
+                            msb,
+                            dist_scale,
+                            inv_q2,
+                            &mut q_err,
+                            &mut q_sig,
+                        );
                     }
-                    cluster_add_f(&mut se);
-                    cluster_add_u(&mut sg);
-                    cluster_add_i(&mut late_parts);
-                    // Recompute late bits from the q-specific early cost, matching compute_quant_stats.
-                    let mut early_q = [0i32; 8];
+                }
+                for q in 1..=msb {
+                    let (se_total, sg_total) = if use_avx {
+                        (q_err[q as usize], q_sig[q as usize])
+                    } else {
+                        square_error_all(
+                            &lanes,
+                            &cols_abs,
+                            false,
+                            pow2i(-q),
+                            pow2i(q),
+                            dist_scale,
+                            inv_q2,
+                        )
+                    };
+                    let mut part_sum = 0i32;
                     for lane in 0..8 {
-                        let mut b4 = (sub_max[lane] as i32) >> q;
+                        let mut b4 = sub_i[lane] >> q;
                         let mut cost = if b4 > 0 { 1 } else { 0 };
                         if msb - q >= 3 {
                             let qp = msb - q - 2;
@@ -804,88 +1159,53 @@ fn quant_band(band: &Band, qr: f32, dist_scale: f32, subs: &mut [Sub], payload: 
                             b4 >>= qp;
                         }
                         cost += find_msb(b4) + 1;
-                        early_q[lane] = cost;
+                        part_sum += (cost - 1).max(0);
                     }
-                    let mut parts = [0i32; 8];
-                    for lane in 0..8 {
-                        parts[lane] = (early_q[lane] - 1).max(0);
-                    }
-                    cluster_add_i(&mut parts);
-                    let late = 8 * parts[0] + sg[0] as i32;
+                    let late = 8 * part_sum + sg_total as i32;
                     if (q as usize) < 16 {
-                        subs[index].err[q as usize] = f16_to_f32(f32_to_f16(se[0].min(60000.0)));
+                        subs[index].err[q as usize] = round16_f32(se_total.min(60000.0));
                         subs[index].cost[q as usize] = late as u16;
                     }
                 }
-                let mut full = [0.0f32; 8];
-                for lane in 0..8 {
-                    let mut e = 0.0f32;
-                    for part in 0..2 {
-                        for i in 0..4 {
-                            let t = lanes[lane].tex[part][i];
-                            e += t * t;
-                        }
-                    }
-                    full[lane] = e * inv_q2;
-                }
-                cluster_add_f(&mut full);
                 let drop_at = (msb + 1) as usize;
                 if drop_at < 16 {
-                    subs[index].err[drop_at] = f16_to_f32(f32_to_f16(full[0].min(60000.0)));
+                    let full_total = if use_avx {
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            tree8_lanes(unsafe { full_error_avx(&cols_abs, inv_q2) })
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            unreachable!()
+                        }
+                    } else {
+                        let mut full = [0.0f32; 8];
+                        for lane in 0..8 {
+                            let mut e = 0.0f32;
+                            for &t in lanes[lane].tex.iter() {
+                                e += t * t;
+                            }
+                            full[lane] = e * inv_q2;
+                        }
+                        tree8_lanes(full)
+                    };
+                    subs[index].err[drop_at] = round16_f32(full_total.min(60000.0));
                     subs[index].cost[drop_at] = 0;
                 }
 
+                payload.reserve(264);
                 for lane in 0..8 {
                     if early[lane] <= 0 {
                         continue;
                     }
                     let lq = &lanes[lane];
-                    let mut sign = 0u32;
-                    for i in 0..4 {
-                        if lq.tex[0][i] < 0.0 {
-                            sign |= 1 << i;
-                        }
-                        if lq.tex[1][i] < 0.0 {
-                            sign |= 1 << (4 + i);
-                        }
-                    }
-                    payload.push(sign as u8);
+                    let sign = Simd::<f32, 8>::from_array(lq.tex)
+                        .simd_lt(Simd::<f32, 8>::splat(0.0))
+                        .to_bitmask() as u32;
                     let iters = quality + plane_code[lane] as i32;
-                    let mut qbit = iters - 1;
-                    while qbit >= 0 {
-                        let mut byte = 0u32;
-                        for i in 0..4 {
-                            byte |= bex(lq.abs_i[0][i] as u32, qbit, 1) << i;
-                            byte |= bex(lq.abs_i[1][i] as u32, qbit, 1) << (4 + i);
-                        }
-                        payload.push(byte as u8);
-                        qbit -= 1;
-                    }
-                }
-                let wrote = payload.len() as u32 - base;
-                if wrote != total as u32 {
-                    // Keep the offset stable even if a lane's early cost disagreed.
-                    let _ = wrote;
+                    push_lane_bits(payload, &lq.abs_i, sign, iters);
                 }
             }
-        }
-    }
-}
-
-fn cluster_add_u(v: &mut [u32; 8]) {
-    for shift in [1usize, 2, 4] {
-        let old = *v;
-        for lane in 0..8 {
-            v[lane] = v[lane].wrapping_add(old[lane ^ shift]);
-        }
-    }
-}
-
-fn cluster_add_i(v: &mut [i32; 8]) {
-    for shift in [1usize, 2, 4] {
-        let old = *v;
-        for lane in 0..8 {
-            v[lane] += old[lane ^ shift];
         }
     }
 }
@@ -912,18 +1232,24 @@ fn analyze_band(
             let block_index = band.off32 + (by32 * band.stride32 + bx32) as usize;
             let mut dist = [0.0; 16];
             let mut cost = [0u32; 16];
+            // Cache the valid 8x8 sub-blocks once for all 16 quant levels.
+            let mut sub_refs: [Option<&Sub>; 16] = [None; 16];
+            for sub in 0..16 {
+                let lx = (sub & 3) as i32;
+                let ly = (sub >> 2) as i32;
+                let x8 = 4 * bx32 + lx;
+                let y8 = 4 * by32 + ly;
+                if x8 < n8x && y8 < n8y {
+                    sub_refs[sub] = Some(&subs[band.off8 + (y8 * band.stride8 + x8) as usize]);
+                }
+            }
             for i in 0..16 {
                 let mut dlane = [0.0f32; 16];
                 let mut clane = [0u32; 16];
                 for sub in 0..16 {
-                    let lx = (sub & 3) as i32;
-                    let ly = (sub >> 2) as i32;
-                    let x8 = 4 * bx32 + lx;
-                    let y8 = 4 * by32 + ly;
-                    if x8 >= n8x || y8 >= n8y {
+                    let Some(s) = sub_refs[sub] else {
                         continue;
-                    }
-                    let s = &subs[band.off8 + (y8 * band.stride8 + x8) as usize];
+                    };
                     let idx = (i as u32).min(s.planes).min(15) as usize;
                     let mut c = u32::from(s.cost[idx]);
                     if c != 0 {
@@ -932,20 +1258,12 @@ fn analyze_band(
                     dlane[sub] = s.err[idx];
                     clane[sub] = c;
                 }
-                for shift in [1usize, 2, 4, 8] {
-                    let od = dlane;
-                    let oc = clane;
-                    for lane in 0..16 {
-                        dlane[lane] += od[lane ^ shift];
-                        clane[lane] = clane[lane].wrapping_add(oc[lane ^ shift]);
-                    }
-                }
-                let mut c0 = clane[0];
+                let mut c0 = tree16_u32(&clane);
                 if c0 != 0 {
                     c0 += 64;
                 }
                 cost[i] = (c0 + 31) >> 5;
-                dist[i] = dlane[0];
+                dist[i] = tree16_f32(&dlane);
             }
             let mut buckets = [0u32; 16];
             let d0 = dist[0];
