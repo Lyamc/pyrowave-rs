@@ -1,8 +1,6 @@
-//! CPU-side submission for the cs_5_0 DWT, quant, and pack shaders.
-//! `d3d11::encode` uploads these bytes and dispatches this list. The shapes
-//! match `src/dwt.cpp` (`PushConstants`, 192-byte batch cbuffer, Texture2DArray
-//! planes and bands) and `src/quant.cpp` / `src/frame.cpp` (160-byte quant
-//! push, 48-byte pack jobs).
+//! Legacy pure-data layout planner retained for API compatibility and layout
+//! tests. The runtime Direct3D 11 full pipeline uses the structured-buffer
+//! layout in `d3d11.rs` and `shaders/d3d_full_*.hlsl` instead.
 
 /// `DXGI_FORMAT_R8_UNORM`. Input planes.
 pub const FORMAT_R8_UNORM: u32 = 61;

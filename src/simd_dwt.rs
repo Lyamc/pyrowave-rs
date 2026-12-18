@@ -1,8 +1,7 @@
 //! CDF 9/7 lifting. Horizontal groups of rows and vertical groups of columns
 //! run as `std::simd` lanes. Constants match `src/shaders/dwt.hlsl`.
 
-use std::simd::num::SimdFloat;
-use std::simd::{Simd, StdFloat};
+use std::simd::Simd;
 
 pub const ALPHA: f32 = -1.586134342059924;
 pub const BETA: f32 = -0.052980118572961;
@@ -17,44 +16,6 @@ pub fn forward_wavelet(plane: &mut [f32], width: usize, height: usize) {
     assert_eq!(plane.len(), width * height, "plane length");
     lift_horizontal(plane, width, height);
     lift_vertical(plane, width, height);
-}
-
-/// Max |sample| of one block. The reduction itself is `f32x8`.
-pub fn reduce_max_abs(samples: &[f32]) -> f32 {
-    let mut acc = Simd::<f32, 8>::splat(0.0);
-    let mut i = 0;
-    while i + 8 <= samples.len() {
-        let v = Simd::<f32, 8>::from_slice(&samples[i..i + 8]);
-        acc = acc.simd_max(v.abs());
-        i += 8;
-    }
-    let mut max_abs = acc.reduce_max();
-    while i < samples.len() {
-        max_abs = max_abs.max(samples[i].abs());
-        i += 1;
-    }
-    max_abs
-}
-
-/// Quantize a block to i16 with an f32x8 scale. Quant 0 keeps the coefficient
-/// magnitude; the scale only moves it onto an integer grid.
-pub fn quantize_block(samples: &[f32], out: &mut [i16]) {
-    assert_eq!(samples.len(), out.len());
-    let scale = Simd::<f32, 8>::splat(4.0);
-    let mut i = 0;
-    while i + 8 <= samples.len() {
-        let v = Simd::<f32, 8>::from_slice(&samples[i..i + 8]) * scale;
-        let rounded = v.round();
-        let arr = rounded.to_array();
-        for lane in 0..8 {
-            out[i + lane] = arr[lane].clamp(-32767.0, 32767.0) as i16;
-        }
-        i += 8;
-    }
-    while i < samples.len() {
-        out[i] = (samples[i] * 4.0).round().clamp(-32767.0, 32767.0) as i16;
-        i += 1;
-    }
 }
 
 fn lift_horizontal(plane: &mut [f32], width: usize, height: usize) {

@@ -1,16 +1,59 @@
 # pyrowave-rs
 
-CPU (`std::simd`), D3D11 `cs_5_0`, OpenGL 4.3, and Vulkan encode through one Rust packetizer. The GPU backends dispatch only the wavelet. Quant, analyze, resolve, and RDO pack are the shared CPU path in `src/rdo.rs`.
+One bit-exact PyroWave encoder with four backends: CPU (`src/rdo.rs`), Direct3D 11
+feature level 11_0 `cs_5_0`, OpenGL 4.3 compute, and Vulkan 1.0 compute. No
+third-party crates.
 
-Bit-exact packets across those backends are the constraint. The shipped wavelet stays `rdo_dwt::forward_level`: `Simd<f32, 2>` pairs, scalar `f32_to_f16` at the shared store, and a contracted `mul_add`. Do not widen that lift. The `simd_dwt` `f32x8` wavelet stays off the `Encoder` path.
+## Current architecture
 
-Items 1–4 are in. Packet bytes match the shared CPU quant, analyze, resolve, and RDO pack path (`encode_pair` against two `encode_target` calls, lavapipe included). A faster bitstream that differs is a failure.
+- `src/full.rs` builds the shared CPU-side plan and GPU tables (band layout,
+  clusters, blocks, quant LUT, DWT jobs) used by every GPU backend.
+- Vulkan, Direct3D 11, and OpenGL run the complete pipeline on the GPU:
+  DWT -> quant -> analyze -> finalize -> resolve -> pack.
+- `src/rdo.rs` is the CPU reference pipeline and the OpenGL fallback when a
+  context exposes fewer than 14 shader-storage-buffer bindings.
+- Shader sources are `shaders/vk_*.comp` (canonical GLSL), generated
+  `shaders/gl_full_*.comp`, and `shaders/d3d_full_*.hlsl`. Embedded binaries are
+  `src/vk_*.spv` and `src/full_*.dxbc`.
 
-## Worth doing
+## Exactness contract
 
-1. Done. `Encoder` keeps two `Scratch` slots and reuses their plane and band buffers across frames. The next level reads the previous LL in place. `encode_stored` borrows band pixels. `xform8` / `xform4` clear one thread-local pending list per tile instead of allocating one. No third-party crates. Bands stay serial because `analyze_band` shares a `consumed` counter. Levels of one component stay serial because each level reads the previous LL.
-2. Done. `plane_from_u8_into` divides bytes by 255 with `f32x8` (tail stays scalar `/ 255.0`). `quant_band` keeps eight `LaneQ` values on the stack. Each lane's eight texels are scaled with `f32x8`, then truncated with `as i32` in the same part/i order. `cluster_max` is unchanged. No third-party crates.
-3. Done for the pair pack. `pack2` uses `_mm_cvtps_ph` with rounding mode 0 when f16c is present, cached once per process. `half_matches_f16c_rne` covers that convert, not `_mm_cvtph_ps`, so `unpack2` stays `f16_to_f32`. The scalar `f32_to_f16` remains the reference for every other convert. No third-party crates.
-4. Done. `Encoder::encode_pair` fills the next frame's planes in the other scratch slot, submits that frame's first wavelet level, packs the current frame, then finishes the rest of the pyramid and packs the next frame. Vulkan records that submit on a second command buffer. D3D11 flushes the dispatch and maps the readback after the pack. OpenGL dispatches, then `glFinish` and the readback after the pack. `encode_target` still returns the frame it was given. `clip_raw` uses `encode_pair` for every two frames. Levels of one component stay serial. No async runtime.
-5. Do not change the lift. Leave the `f32x2` lift order unchanged. That order is what keeps packet bytes identical on the RTX 2060 SUPER, lavapipe, and the Radeon HD 6670.
+- Packet bytes are bit-identical across CPU and every available GPU backend.
+- `rdo_dwt::forward_level_into` keeps the shipped lift order: `f32x2` pairs,
+  fp16 rounding at the shared store, and contracted `f32::mul_add`/FMA. Do not
+  widen or reorder that lift.
+- `f32_to_f16` is deterministic software round-to-nearest-even in every DWT
+  shader; `f16_to_f32` is exact on both sides.
+- `analyze` uses the deterministic polynomial `log2_det` shared by CPU, GLSL,
+  and HLSL; it does not call the GPU transcendental `log2`. Division in the
+  quant/analyze/ratio paths uses the same corrected operations as the CPU path.
+- `tests/backend_parity.rs` compares CPU packet bytes, packet counts,
+  multi-frame sequences, target/size changes, chroma modes, and `encode_pair`
+  against every GPU backend that initializes on the machine.
+- `tests/shader_artifacts.rs` validates the shader manifest, generated OpenGL
+  sources, and embedded SPIR-V/DXBC blobs; with Python plus
+  `glslangValidator`/`fxc` it also checks a clean recompile byte-for-byte.
 
+## Shader build
+
+Rebuild all generated OpenGL sources and embedded binaries with:
+
+```sh
+python tools/build_shaders.py
+python tools/build_shaders.py --check
+```
+
+The script uses `glslangValidator` for Vulkan SPIR-V and `fxc` for `cs_5_0`
+DXBC, and updates `shaders/manifest.txt`. Do not edit generated `gl_full_*.comp`
+files by hand; edit the canonical `vk_*.comp` source instead.
+
+## Hardware and fallbacks
+
+- Vulkan: Vulkan 1.0 compute, no optional extensions.
+- Direct3D 11: feature level 11_0, `cs_5_0`, 8 UAV slots, structured buffers.
+- OpenGL 4.3: compute shaders and at least 14 SSBO binding points; capability is
+  checked at device creation. Fewer bindings selects the CPU fallback inside
+  the OpenGL backend instead of failing shader linking.
+- Target hardware includes the AN515 machine (no hardware Vulkan ICD; lavapipe
+  is its Vulkan device, D3D11/OpenGL are hardware-only). Run
+  `PYRO_REQUIRE_BACKENDS=1 cargo test --release --test backend_parity` there.

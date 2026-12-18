@@ -1,12 +1,13 @@
-//! PyroWave encoder. One pipeline (band list, wavelet, packetize) with three
-//! backends: CPU (`std::simd`), Direct3D 11 feature level 11_0 `cs_5_0`, and
-//! OpenGL 4.3 compute.
+//! PyroWave encoder. One pipeline (band list, wavelet, packetize) with four
+//! backends: CPU, Direct3D 11 feature level 11_0 `cs_5_0`, OpenGL 4.3 compute,
+//! and Vulkan compute.
 
 #![feature(portable_simd)]
 
-mod cpu;
 mod d3d11;
+#[allow(dead_code)]
 mod d3d11_plan;
+mod full;
 mod jobs;
 mod opengl;
 mod packet;
@@ -134,9 +135,10 @@ impl Encoder {
     /// Encode at a caller-chosen payload budget. The budget is the reference
     /// `maximum_bitstream_size`: it includes the 8-byte sequence header, and
     /// resolve sees that size in words after the header is removed.
-    /// CPU runs the host wavelet. Vulkan, D3D11, and OpenGL dispatch that
-    /// backend's wavelet, then all four share quant, analyze, finalize,
-    /// resolve, and RDO pack.
+    /// CPU runs the host pipeline. Vulkan, D3D11, and OpenGL run the full DWT,
+    /// quant, analyze, finalize, resolve, and pack pipeline on the GPU; OpenGL
+    /// falls back to the CPU pipeline when the context lacks the required
+    /// shader-storage-buffer bindings.
     pub fn encode_target(&mut self, frame: &YuvFrame<'_>, target: u32) -> Result<(), String> {
         let target = target & !3;
         if target == 0 {
@@ -202,8 +204,6 @@ impl Encoder {
     /// Encode two frames. [`Encoder::packetize`] writes the second.
     /// [`Encoder::packetize_previous`] writes the first. Bytes match two
     /// [`Encoder::encode_target`] calls, including sequence numbers.
-    /// The next frame's planes occupy the other scratch slot. On a GPU backend
-    /// its first wavelet level is submitted before the CPU packs the first frame.
     pub fn encode_pair(&mut self, first: &YuvFrame<'_>, second: &YuvFrame<'_>, target: u32) -> Result<(), String> {
         let target = target & !3;
         if target == 0 {
@@ -345,7 +345,14 @@ pub fn opengl_shaders_are_430() -> bool {
 /// here on purpose: it does not open a device.
 pub fn probe_gpu_devices(allow_software: bool) -> (String, String) {
     let d3d = match d3d11::create_device(allow_software) {
-        Ok(device) => format!("D3D11 ok: {}", d3d11::device_name(&device)),
+        Ok(device) => {
+            format!(
+                "D3D11 ok: {} (feature level {:#x}, {})",
+                d3d11::device_name(&device),
+                d3d11::FEATURE_LEVEL_11_0,
+                d3d11::SHADER_TARGET
+            )
+        }
         Err(err) => err,
     };
     let gl = match opengl::create_device(allow_software) {

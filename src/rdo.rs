@@ -327,6 +327,7 @@ where
 }
 
 /// Run the reference level schedule. `dispatch` writes LL, HL, LH, HH at `aligned/2`.
+#[cfg(test)]
 pub fn build_stored<F>(
     y: &[u8],
     u: &[u8],
@@ -411,7 +412,7 @@ pub fn encode_stored(
     let mut ops = vec![Op { quant: 0, packed: 0 }; 2048 * per_sub];
     let mut consumed = 0u32;
     for band in &bands {
-        analyze_band(band, &subs, per_sub, shamt, aligned, &mut savings, &mut ops, &mut consumed);
+        analyze_band(band, &subs, shamt, aligned, &mut savings, &mut ops, &mut consumed);
     }
     finalize(&mut savings);
     let mut quant = vec![0i32; count32];
@@ -426,7 +427,7 @@ pub fn encode_stored(
         let code = encode_quant(1.0 / quant_resolution(band.level as i32, band.component as i32, band.band as i32));
         pack_band(band, &subs, &payload, &quant, code, sequence & 7, &mut blocks);
     }
-    Ok(FrameBits { width, height, chroma_444, blocks })
+    Ok(FrameBits { width, height, chroma_444, blocks, packed: None })
 }
 
 fn align32(v: i32) -> i32 {
@@ -705,13 +706,12 @@ fn quant_band(band: &Band, qr: f32, dist_scale: f32, subs: &mut [Sub], payload: 
                 let inv_q2 = inv_q * inv_q;
                 let mut early = [0i32; 8];
                 let mut plane_code = [0u32; 8];
-                let mut quality = 0i32;
                 let mut block4 = [0i32; 8];
                 for lane in 0..8 {
                     block4[lane] = sub_max[lane] as i32;
                 }
                 // quality planes and msb are functions of the cluster max, identical on every lane.
-                quality = if msb >= 3 { msb - 2 } else { 0 };
+                let quality = if msb >= 3 { msb - 2 } else { 0 };
                 for lane in 0..8 {
                     let mut b4 = block4[lane] >> 0;
                     let mut cost = if b4 > 0 { 1 } else { 0 };
@@ -733,15 +733,14 @@ fn quant_band(band: &Band, qr: f32, dist_scale: f32, subs: &mut [Sub], payload: 
                     sig[lane] = s;
                 }
                 cluster_add_u(&mut sig);
-                let mut late0 = 0i32;
-                {
+                let late0 = {
                     let mut parts = [0i32; 8];
                     for lane in 0..8 {
                         parts[lane] = (early[lane] - 1).max(0);
                     }
                     cluster_add_i(&mut parts);
-                    late0 = 8 * parts[0] + sig[0] as i32;
-                }
+                    8 * parts[0] + sig[0] as i32
+                };
                 let mut scan = early;
                 scan8(&mut scan);
                 let total = scan[7];
@@ -900,7 +899,6 @@ fn per_subdivision(num_blocks: usize) -> usize {
 fn analyze_band(
     band: &Band,
     subs: &[Sub],
-    per_sub: usize,
     shamt: u32,
     aligned: usize,
     savings: &mut [u32],
@@ -912,40 +910,8 @@ fn analyze_band(
     for by32 in 0..band.n32y {
         for bx32 in 0..band.n32x {
             let block_index = band.off32 + (by32 * band.stride32 + bx32) as usize;
-            let mut dist = [0.0f32; 16];
+            let mut dist = [0.0; 16];
             let mut cost = [0u32; 16];
-            for i in 0..16 {
-                for sub in 0..16 {
-                    let lx = (sub & 3) as i32;
-                    let ly = (sub >> 2) as i32;
-                    let x8 = 4 * bx32 + lx;
-                    let y8 = 4 * by32 + ly;
-                    if x8 >= n8x || y8 >= n8y {
-                        continue;
-                    }
-                    let s = &subs[band.off8 + (y8 * band.stride8 + x8) as usize];
-                    let idx = i.min(s.planes as usize).min(15);
-                    let mut c = u32::from(s.cost[idx]);
-                    if c != 0 {
-                        c += 24;
-                    }
-                    dist[sub] += s.err[idx];
-                    cost[sub] = cost[sub].wrapping_add(c);
-                }
-                for shift in [1usize, 2, 4, 8] {
-                    let od = dist;
-                    let oc = cost;
-                    for lane in 0..16 {
-                        // Butterfly is per quant index, across the 16 subblocks.
-                        // Running it inside the quant loop mixes indices. Do it after.
-                        let _ = (od, oc, lane, shift);
-                    }
-                }
-            }
-            // The loop above added every subblock into dist[sub] for every i, which is wrong.
-            // Recompute cleanly.
-            dist = [0.0; 16];
-            cost = [0; 16];
             for i in 0..16 {
                 let mut dlane = [0.0f32; 16];
                 let mut clane = [0u32; 16];
@@ -1012,12 +978,63 @@ fn analyze_band(
     }
 }
 
+const LOG2_COEFF: [f32; 20] = [
+    f32::from_bits(0x3fb8aa3b),
+    f32::from_bits(0xbf38aa3b),
+    f32::from_bits(0x3ef6384f),
+    f32::from_bits(0xbeb8aa3b),
+    f32::from_bits(0x3e93bb63),
+    f32::from_bits(0xbe76384f),
+    f32::from_bits(0x3e530bb1),
+    f32::from_bits(0xbe38aa3b),
+    f32::from_bits(0x3e24258a),
+    f32::from_bits(0xbe13bb63),
+    f32::from_bits(0x3e064d42),
+    f32::from_bits(0xbdf6384f),
+    f32::from_bits(0x3de347ab),
+    f32::from_bits(0xbdd30bb1),
+    f32::from_bits(0x3dc4f9d9),
+    f32::from_bits(0xbdb8aa3b),
+    f32::from_bits(0x3dadcd65),
+    f32::from_bits(0xbda4258a),
+    f32::from_bits(0x3d9b81e1),
+    f32::from_bits(0xbd93bb63),
+];
+
+fn log2_det(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32;
+    if exp == 0 {
+        return -128.0;
+    }
+    let mut e = exp - 127;
+    let mut m = f32::from_bits((bits & 0x007fffff) | 0x3f800000);
+    if m > f32::from_bits(0x3fb504f3) {
+        m *= 0.5;
+        e += 1;
+    }
+    let f = m - 1.0;
+    let mut p = LOG2_COEFF[19];
+    let mut k = 18usize;
+    while k < 20 {
+        p = p * f + LOG2_COEFF[k];
+        if k == 0 {
+            break;
+        }
+        k -= 1;
+    }
+    e as f32 + f * p
+}
+
 fn bucket_of(d: f32, cost: f32, d_base: f32, cost_base: f32) -> u32 {
     if cost == cost_base {
         return 0;
     }
     let ratio = (d - d_base).max(0.0) / (cost_base - cost);
-    let index = 60.0 + 2.0 * ratio.log2();
+    if !(ratio > 0.0) || ratio > 1.0e38 {
+        return 0;
+    }
+    let index = 60.0 + 2.0 * log2_det(ratio);
     let shifted = index + 0.5;
     if !shifted.is_finite() || shifted <= 0.0 {
         0
@@ -1244,8 +1261,6 @@ fn pack_band(
             let nsub = ballot.count_ones();
             let mut plane_excl = [0u32; 16];
             let mut sign_excl = [0u32; 16];
-            let mut plane_sum = 0u32;
-            let mut sign_sum = 0u32;
             let mut running_p = 0u32;
             let mut running_s = 0u32;
             for sub in 0..16 {
@@ -1254,8 +1269,6 @@ fn pack_band(
                 running_p = running_p.wrapping_add(plane_bytes[sub]);
                 running_s = running_s.wrapping_add(sign_bits[sub]);
             }
-            plane_sum = running_p;
-            sign_sum = running_s;
             let mut bank = [0u32; 32];
             let mut compact = 0u32;
             for sub in 0..16 {
@@ -1332,8 +1345,8 @@ fn pack_band(
                     }
                 }
             }
-            let sign_bytes = (sign_sum + 7) / 8;
-            let sign_base = (8 + 3 * nsub + plane_sum) as usize;
+            let sign_bytes = (running_s + 7) / 8;
+            let sign_base = (8 + 3 * nsub + running_p) as usize;
             let mut i = 0u32;
             while i < sign_bytes / 4 {
                 let word = bank[i as usize];
@@ -1352,7 +1365,6 @@ fn pack_band(
                 }
                 j += 1;
             }
-            let _ = plane_sum;
             blocks[block_index].bytes = pkt;
         }
     }

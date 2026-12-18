@@ -1,14 +1,21 @@
 //! Vulkan compute encode. Loads the real loader, rejects lavapipe unless
-//! `allow_software` is set, and dispatches the embedded CDF 9/7 tile shader.
-//! Every luma and chroma tile is lifted, quantized, and packed.
+//! `allow_software` is set, and runs the full DWT, quant, analyze, finalize,
+//! resolve, and pack pipeline in one command buffer.
 
-use crate::packet::{block_record, BlockMeta, FrameBits};
-use crate::rdo::LevelWave;
+use crate::packet::FrameBits;
 use crate::Chroma;
 use std::ffi::CString;
 use std::os::raw::{c_char, c_void};
 
-const SPIRV: &[u8] = include_bytes!("rdo_dwt.spv");
+const SPV_DWT: &[u8] = include_bytes!("vk_dwt.spv");
+const SPV_QUANT: &[u8] = include_bytes!("vk_quant.spv");
+const SPV_ANALYZE: &[u8] = include_bytes!("vk_analyze.spv");
+const SPV_FINALIZE: &[u8] = include_bytes!("vk_finalize.spv");
+const SPV_RESOLVE: &[u8] = include_bytes!("vk_resolve.spv");
+const SPV_PACK: &[u8] = include_bytes!("vk_pack.spv");
+const FULL_BINDINGS: u32 = 14;
+const FULL_PUSH_BYTES: u32 = 64;
+const MEM_BARRIER_STYPE: u32 = 46;
 
 const API_1_0: u32 = 1 << 22;
 const QUEUE_COMPUTE: u32 = 0x2;
@@ -16,7 +23,6 @@ const STAGE_COMPUTE: u32 = 0x20;
 const STAGE_HOST: u32 = 0x4000;
 const ACCESS_SHADER_READ: u32 = 0x20;
 const ACCESS_SHADER_WRITE: u32 = 0x40;
-const ACCESS_HOST_READ: u32 = 0x2000;
 const ACCESS_HOST_WRITE: u32 = 0x4000;
 const BUFFER_STORAGE: u32 = 0x20;
 const BUFFER_TRANSFER_SRC: u32 = 0x1;
@@ -64,13 +70,13 @@ type FnBindSets = unsafe extern "system" fn(u64, u32, u64, u32, u32, *const u64,
 type FnPush = unsafe extern "system" fn(u64, u64, u32, u32, u32, *const u8);
 type FnDispatch = unsafe extern "system" fn(u64, u32, u32, u32);
 type FnCopy = unsafe extern "system" fn(u64, u64, u64, u32, *const CopyRegion);
+type FnFill = unsafe extern "system" fn(u64, u64, u64, u64, u32);
 type FnBarrier = unsafe extern "system" fn(u64, u32, u32, u32, u32, *const c_void, u32, *const BufBarrier, u32, *const c_void);
 type FnResetFence = unsafe extern "system" fn(u64, u32, *const u64) -> i32;
+type FnFenceStatus = unsafe extern "system" fn(u64, u64) -> i32;
 type FnSubmit = unsafe extern "system" fn(u64, u32, *const SubmitInfo, u64) -> i32;
 type FnWait = unsafe extern "system" fn(u64, u32, *const u64, u32, u64) -> i32;
 type FnResetPool = unsafe extern "system" fn(u64, u64, u32) -> i32;
-type FnDestroyDevice = unsafe extern "system" fn(u64, *const c_void);
-type FnDestroyInstance = unsafe extern "system" fn(u64, *const c_void);
 
 #[repr(C)]
 struct InstanceInfo {
@@ -359,28 +365,92 @@ struct SubmitInfo {
 }
 
 #[repr(C)]
-struct Push {
-    width: u32,
-    height: u32,
-    cw: u32,
-    ch: u32,
-    prefix: u32,
-    energy: u32,
+struct MemBarrier {
+    s_type: u32,
+    p_next: *const c_void,
+    src_access: u32,
+    dst_access: u32,
 }
 
 #[repr(C)]
-struct DwtPush {
-    res_w: i32,
-    res_h: i32,
-    aligned_w: i32,
-    aligned_h: i32,
-    dc: i32,
-    dst_w: i32,
+struct FullDwtDispatchPush {
+    level: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+#[repr(C)]
+struct FullQuantPush {
+    stride_words: u32,
+    total8: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+struct FullAnalyzePush {
+    count32: u32,
+    per_sub: u32,
+    shamt: u32,
+    aligned: u32,
+    epoch: u32,
+}
+
+#[repr(C)]
+struct FullResolvePush {
+    target_words: i32,
+    per_sub: u32,
+    count32: u32,
+    epoch: u32,
+}
+
+#[repr(C)]
+struct FullPackPush {
+    sequence: u32,
+    count32: u32,
+    payload_bytes: u32,
+    max_words: u32,
+}
+
+struct Full {
+    plan: crate::full::Plan,
+    planes: u64,
+    planes_mem: u64,
+    staging: u64,
+    staging_mem: u64,
+    map_staging: *mut u8,
+    bands: u64,
+    bands_mem: u64,
+    band_infos: u64,
+    band_infos_mem: u64,
+    subs: u64,
+    subs_mem: u64,
+    payload: u64,
+    payload_mem: u64,
+    savings: u64,
+    savings_mem: u64,
+    ops: u64,
+    ops_mem: u64,
+    quant: u64,
+    quant_mem: u64,
+    blocks: u64,
+    blocks_mem: u64,
+    bitstream: u64,
+    bitstream_mem: u64,
+    map_bitstream: *mut u8,
+    meta: u64,
+    meta_mem: u64,
+    map_meta: *mut u8,
+    byte_lut: u64,
+    byte_lut_mem: u64,
+    clusters: u64,
+    clusters_mem: u64,
+    dwt_jobs_buf: u64,
+    dwt_jobs_mem: u64,
 }
 
 struct Procs {
-    destroy_instance: FnDestroyInstance,
-    destroy_device: FnDestroyDevice,
     destroy_buffer: FnDestroyBuffer,
     free_mem: FnFreeMem,
     create_buffer: FnCreateBuffer,
@@ -398,8 +468,10 @@ struct Procs {
     push: FnPush,
     dispatch: FnDispatch,
     copy: FnCopy,
+    fill: FnFill,
     barrier: FnBarrier,
     reset_fence: FnResetFence,
+    fence_status: FnFenceStatus,
     submit: FnSubmit,
     wait: FnWait,
     reset_pool: FnResetPool,
@@ -408,42 +480,16 @@ struct Procs {
 struct Gpu {
     #[allow(dead_code)]
     lib: *mut c_void,
-    instance: u64,
     device: u64,
     queue: u64,
-    layout: u64,
-    pipeline: u64,
-    pool: u64,
-    set: u64,
     cmd_pool: u64,
     cmd: u64,
     fence: u64,
-    /// Second command buffer. The first level of frame N+1 is submitted here
-    /// while the CPU packs frame N. The pool is not reset until that fence signals.
-    cmd_b: u64,
-    fence_b: u64,
-    inflight: bool,
-    level_n: usize,
-    family: u32,
     mem: MemProps,
-    buf_in: u64,
-    mem_in: u64,
-    buf_out: u64,
-    mem_out: u64,
-    dev_in: u64,
-    dev_in_mem: u64,
-    dev_out: u64,
-    dev_out_mem: u64,
-    map_in: *mut u8,
-    map_out: *mut u8,
-    width: u32,
-    height: u32,
-    chroma_444: bool,
-    prefix: u32,
-    upload: usize,
-    ready: bool,
-    cap_in: u64,
-    cap_out: u64,
+    full_layout: u64,
+    full_set: u64,
+    full_pipes: [u64; 6],
+    full: Option<Box<Full>>,
     procs: Procs,
 }
 
@@ -462,7 +508,7 @@ pub fn create_device(allow_software: bool) -> Result<Device, String> {
 
 pub fn encode(
     device: &Device,
-    scratch: &mut crate::rdo::Scratch,
+    _scratch: &mut crate::rdo::Scratch,
     y: &[u8],
     u: &[u8],
     v: &[u8],
@@ -473,17 +519,14 @@ pub fn encode(
     sequence: u32,
 ) -> Result<FrameBits, String> {
     let mut gpu = device.gpu.borrow_mut();
-    let mut wave = VkWave { gpu: &mut gpu };
-    crate::rdo::encode_scratch(scratch, y, u, v, width, height, chroma, target, sequence, |src, rw, rh, alw, alh, dc, out| {
-        wave.dispatch(src, rw, rh, alw, alh, dc, out)
-    })
-    .map_err(|err| format!("Vulkan encode failed: {err}"))
+    unsafe { encode_full(&mut gpu, y, u, v, width, height, chroma, target, sequence) }
+        .map_err(|err| format!("Vulkan encode failed: {err}"))
 }
 
 pub fn encode_pair(
     device: &Device,
-    slot0: &mut crate::rdo::Scratch,
-    slot1: &mut crate::rdo::Scratch,
+    _slot0: &mut crate::rdo::Scratch,
+    _slot1: &mut crate::rdo::Scratch,
     y0: &[u8],
     u0: &[u8],
     v0: &[u8],
@@ -498,228 +541,475 @@ pub fn encode_pair(
     seq1: u32,
 ) -> Result<(FrameBits, FrameBits), String> {
     let mut gpu = device.gpu.borrow_mut();
-    let mut wave = VkWave { gpu: &mut gpu };
-    crate::rdo::encode_pair_scratch(
-        slot0, slot1, y0, u0, v0, y1, u1, v1, width, height, chroma, target, seq0, seq1, &mut wave,
-    )
-    .map_err(|err| format!("Vulkan encode failed: {err}"))
+    let first = unsafe { encode_full(&mut gpu, y0, u0, v0, width, height, chroma, target, seq0) }
+        .map_err(|err| format!("Vulkan encode failed: {err}"))?;
+    let second = unsafe { encode_full(&mut gpu, y1, u1, v1, width, height, chroma, target, seq1) }
+        .map_err(|err| format!("Vulkan encode failed: {err}"))?;
+    Ok((first, second))
 }
 
-struct VkWave<'a> {
-    gpu: &'a mut Gpu,
-}
-
-impl crate::rdo::LevelWave for VkWave<'_> {
-    fn dispatch(
-        &mut self,
-        src: &[f32],
-        res_w: i32,
-        res_h: i32,
-        aligned_w: i32,
-        aligned_h: i32,
-        dc: bool,
-        out: &mut [Vec<f32>; 4],
-    ) -> Result<(), String> {
-        unsafe { dispatch_into(self.gpu, src, res_w, res_h, aligned_w, aligned_h, dc, true, out) }
-    }
-
-    fn submit_first(
-        &mut self,
-        src: &[f32],
-        res_w: i32,
-        res_h: i32,
-        aligned_w: i32,
-        aligned_h: i32,
-        dc: bool,
-    ) -> Result<(), String> {
-        let mut ignored = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-        unsafe { dispatch_into(self.gpu, src, res_w, res_h, aligned_w, aligned_h, dc, false, &mut ignored) }
-    }
-
-    fn finish_first(
-        &mut self,
-        _src: &[f32],
-        _res_w: i32,
-        _res_h: i32,
-        _aligned_w: i32,
-        _aligned_h: i32,
-        _dc: bool,
-        out: &mut [Vec<f32>; 4],
-    ) -> Result<(), String> {
-        unsafe { finish_into(self.gpu, out) }
-    }
-}
-
-unsafe fn dispatch_into(
-    gpu: &mut Gpu,
-    src: &[f32],
-    res_w: i32,
-    res_h: i32,
-    aligned_w: i32,
-    aligned_h: i32,
-    dc: bool,
-    wait: bool,
-    out: &mut [Vec<f32>; 4],
-) -> Result<(), String> {
-    if gpu.inflight {
-        return Err("Vulkan wavelet is already in flight".into());
-    }
-    let ow = aligned_w / 2;
-    let oh = aligned_h / 2;
-    if ow <= 0 || oh <= 0 || res_w <= 0 || res_h <= 0 {
-        return Err("wavelet level is empty".into());
-    }
-    let need = (res_w as usize).saturating_mul(res_h as usize);
-    if src.len() < need {
-        return Err("wavelet source is short".into());
-    }
-    let n = (ow as usize).saturating_mul(oh as usize);
-    let in_bytes = (need * 4) as u64;
-    let out_bytes = (n * 4 * 4) as u64;
-    ensure_dwt_buffers(gpu, in_bytes, out_bytes)?;
-    std::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, gpu.map_in, in_bytes as usize);
-    std::ptr::write_bytes(gpu.map_out, 0, out_bytes as usize);
-    let push = DwtPush {
-        res_w,
-        res_h,
-        aligned_w,
-        aligned_h,
-        dc: i32::from(dc),
-        dst_w: ow,
-    };
-    let gx = ((aligned_w + 31) / 32) as u32;
-    let gy = ((aligned_h + 31) / 32) as u32;
-    let (cmd, fence) = if wait { (gpu.cmd, gpu.fence) } else { (gpu.cmd_b, gpu.fence_b) };
-    submit_level(gpu, cmd, fence, &push, gx, gy)?;
-    gpu.level_n = n;
-    if wait {
-        wait_fence(gpu, fence)?;
-        read_bands(gpu, out);
-        Ok(())
-    } else {
-        gpu.inflight = true;
-        Ok(())
-    }
-}
-
-unsafe fn finish_into(gpu: &mut Gpu, out: &mut [Vec<f32>; 4]) -> Result<(), String> {
-    if !gpu.inflight {
-        return Err("Vulkan wavelet is not in flight".into());
-    }
-    wait_fence(gpu, gpu.fence_b)?;
-    gpu.inflight = false;
-    read_bands(gpu, out);
-    Ok(())
-}
-
-unsafe fn read_bands(gpu: &Gpu, out: &mut [Vec<f32>; 4]) {
-    let n = gpu.level_n;
-    let raw = std::slice::from_raw_parts(gpu.map_out as *const f32, n * 4);
-    for band in 0..4 {
-        out[band].clear();
-        out[band].extend_from_slice(&raw[band * n..(band + 1) * n]);
-    }
-    crate::rdo_dwt::note_level("vulkan", out);
-}
-
-unsafe fn wait_fence(gpu: &Gpu, fence: u64) -> Result<(), String> {
-    vk((gpu.procs.wait)(gpu.device, 1, &fence, 1, 30_000_000_000), "vkWaitForFences")
-}
-
-unsafe fn ensure_dwt_buffers(gpu: &mut Gpu, in_bytes: u64, out_bytes: u64) -> Result<(), String> {
-    if gpu.buf_in != 0 && gpu.cap_in >= in_bytes && gpu.cap_out >= out_bytes {
-        return Ok(());
-    }
-    if gpu.buf_in != 0 {
-        (gpu.procs.destroy_buffer)(gpu.device, gpu.buf_in, std::ptr::null());
-        (gpu.procs.free_mem)(gpu.device, gpu.mem_in, std::ptr::null());
-        (gpu.procs.destroy_buffer)(gpu.device, gpu.buf_out, std::ptr::null());
-        (gpu.procs.free_mem)(gpu.device, gpu.mem_out, std::ptr::null());
-        gpu.buf_in = 0;
-    }
-    let in_size = in_bytes.max(gpu.cap_in).max(256);
-    let out_size = out_bytes.max(gpu.cap_out).max(256);
-    let (buf_in, mem_in, map_in) = make_buffer(gpu, in_size, BUFFER_STORAGE, Place::HostShared)?;
-    let (buf_out, mem_out, map_out) = match make_buffer(gpu, out_size, BUFFER_STORAGE, Place::HostShared) {
-        Ok(buf) => buf,
-        Err(err) => {
-            (gpu.procs.destroy_buffer)(gpu.device, buf_in, std::ptr::null());
-            (gpu.procs.free_mem)(gpu.device, mem_in, std::ptr::null());
-            return Err(err);
-        }
-    };
-    let infos = [
-        BufDesc { buffer: buf_in, offset: 0, range: WHOLE },
-        BufDesc { buffer: buf_out, offset: 0, range: WHOLE },
-    ];
-    let writes = [
-        WriteSet {
-            s_type: 35,
-            p_next: std::ptr::null(),
-            dst: gpu.set,
-            binding: 0,
-            element: 0,
-            count: 1,
-            desc_type: DESC_STORAGE,
-            image: std::ptr::null(),
-            buffer: &infos[0],
-            texel: std::ptr::null(),
-        },
-        WriteSet {
-            s_type: 35,
-            p_next: std::ptr::null(),
-            dst: gpu.set,
-            binding: 1,
-            element: 0,
-            count: 1,
-            desc_type: DESC_STORAGE,
-            image: std::ptr::null(),
-            buffer: &infos[1],
-            texel: std::ptr::null(),
-        },
-    ];
-    (gpu.procs.update_sets)(gpu.device, 2, writes.as_ptr(), 0, std::ptr::null());
-    gpu.buf_in = buf_in;
-    gpu.mem_in = mem_in;
-    gpu.map_in = map_in;
-    gpu.buf_out = buf_out;
-    gpu.mem_out = mem_out;
-    gpu.map_out = map_out;
-    gpu.cap_in = in_size;
-    gpu.cap_out = out_size;
-    Ok(())
-}
-
-unsafe fn submit_level(
+unsafe fn full_mem_barrier(
     gpu: &Gpu,
     cmd: u64,
-    fence: u64,
-    push: &DwtPush,
-    groups_x: u32,
-    groups_y: u32,
-) -> Result<(), String> {
-    if gpu.inflight {
-        return Err("Vulkan command pool is still in flight".into());
+    src_stage: u32,
+    dst_stage: u32,
+    src_access: u32,
+    dst_access: u32,
+) {
+    let mb = MemBarrier {
+        s_type: MEM_BARRIER_STYPE,
+        p_next: std::ptr::null(),
+        src_access,
+        dst_access,
+    };
+    (gpu.procs.barrier)(
+        cmd,
+        src_stage,
+        dst_stage,
+        0,
+        0,
+        &mb as *const MemBarrier as *const c_void,
+        0,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+    );
+}
+
+unsafe fn upload_device_sync(gpu: &mut Gpu, dst: u64, data: &[u8]) -> Result<(), String> {
+    let padded = (data.len() + 3) & !3;
+    if padded == 0 {
+        return Ok(());
     }
+    let (src, mem, map) = make_buffer(gpu, padded as u64, BUFFER_TRANSFER_SRC, Place::HostShared)?;
+    std::ptr::write_bytes(map, 0, padded);
+    std::ptr::copy_nonoverlapping(data.as_ptr(), map, data.len());
+    vk((gpu.procs.reset_pool)(gpu.device, gpu.cmd_pool, 0), "vkResetCommandPool")?;
+    let begin = BeginInfo { s_type: 42, p_next: std::ptr::null(), flags: 0x1, inherit: std::ptr::null() };
+    vk((gpu.procs.begin)(gpu.cmd, &begin), "vkBeginCommandBuffer")?;
+    full_mem_barrier(
+        gpu,
+        gpu.cmd,
+        STAGE_HOST,
+        STAGE_TRANSFER,
+        ACCESS_HOST_WRITE,
+        ACCESS_TRANSFER_READ,
+    );
+    let region = CopyRegion { src: 0, dst: 0, size: padded as u64 };
+    (gpu.procs.copy)(gpu.cmd, src, dst, 1, &region);
+    full_mem_barrier(
+        gpu,
+        gpu.cmd,
+        STAGE_TRANSFER,
+        STAGE_COMPUTE,
+        ACCESS_TRANSFER_WRITE,
+        ACCESS_SHADER_READ,
+    );
+    vk((gpu.procs.end)(gpu.cmd), "vkEndCommandBuffer")?;
+    vk((gpu.procs.reset_fence)(gpu.device, 1, &gpu.fence), "vkResetFences")?;
+    let submit = SubmitInfo {
+        s_type: 4,
+        p_next: std::ptr::null(),
+        wait_count: 0,
+        waits: std::ptr::null(),
+        wait_stages: std::ptr::null(),
+        cmd_count: 1,
+        cmds: &gpu.cmd,
+        signal_count: 0,
+        signals: std::ptr::null(),
+    };
+    vk((gpu.procs.submit)(gpu.queue, 1, &submit, gpu.fence), "vkQueueSubmit")?;
+    wait_fence(gpu, gpu.fence)?;
+    (gpu.procs.destroy_buffer)(gpu.device, src, std::ptr::null());
+    (gpu.procs.free_mem)(gpu.device, mem, std::ptr::null());
+    Ok(())
+}
+
+unsafe fn free_full(gpu: &Gpu, full: &Full) {
+    for (buf, mem) in [
+        (full.planes, full.planes_mem),
+        (full.staging, full.staging_mem),
+        (full.bands, full.bands_mem),
+        (full.band_infos, full.band_infos_mem),
+        (full.subs, full.subs_mem),
+        (full.payload, full.payload_mem),
+        (full.savings, full.savings_mem),
+        (full.ops, full.ops_mem),
+        (full.quant, full.quant_mem),
+        (full.blocks, full.blocks_mem),
+        (full.bitstream, full.bitstream_mem),
+        (full.meta, full.meta_mem),
+        (full.byte_lut, full.byte_lut_mem),
+        (full.clusters, full.clusters_mem),
+        (full.dwt_jobs_buf, full.dwt_jobs_mem),
+    ] {
+        if buf != 0 {
+            (gpu.procs.destroy_buffer)(gpu.device, buf, std::ptr::null());
+        }
+        if mem != 0 {
+            (gpu.procs.free_mem)(gpu.device, mem, std::ptr::null());
+        }
+    }
+}
+
+unsafe fn prepare_full(
+    gpu: &mut Gpu,
+    width: u32,
+    height: u32,
+    chroma_444: bool,
+    cw: u32,
+    ch: u32,
+) -> Result<(), String> {
+    if let Some(old) = gpu.full.take() {
+        free_full(gpu, &old);
+    }
+    let plan = crate::full::build_plan(width, height, chroma_444, cw, ch)?;
+    let count32 = plan.count32;
+    let total8 = plan.total8;
+    let savings_u32 = crate::full::SAVINGS_WORDS;
+    let ops_entries = plan.ops_entries;
+    let meta_padded = plan.meta_bytes;
+
+    let make_dev = |size: u64, usage: u32| make_buffer(gpu, size.max(4), usage, Place::Device);
+    let (planes, planes_mem, _) =
+        make_buffer(gpu, plan.in_bytes.max(4) as u64, BUFFER_STORAGE | BUFFER_TRANSFER_DST, Place::Device)?;
+    let (staging, staging_mem, map_staging) =
+        make_buffer(gpu, plan.in_bytes.max(4) as u64, BUFFER_TRANSFER_SRC, Place::HostShared)?;
+    let (bands, bands_mem, _) =
+        make_dev((plan.total_floats * 4) as u64, BUFFER_STORAGE | BUFFER_TRANSFER_DST)?;
+    let (band_infos_buf, band_infos_mem, _) =
+        make_dev(plan.band_info_bytes.len() as u64, BUFFER_STORAGE | BUFFER_TRANSFER_DST)?;
+    let (subs, subs_mem, _) = make_dev((total8 * 144) as u64, BUFFER_STORAGE)?;
+    let (payload, payload_mem, _) =
+        make_dev((total8 * crate::full::PAYLOAD_STRIDE_BYTES).max(4) as u64, BUFFER_STORAGE)?;
+    let (savings, savings_mem, _) =
+        make_dev((savings_u32 * 4) as u64, BUFFER_STORAGE | BUFFER_TRANSFER_DST)?;
+    let (ops, ops_mem, _) =
+        make_dev((ops_entries * 8) as u64, BUFFER_STORAGE | BUFFER_TRANSFER_DST)?;
+    let (quant, quant_mem, _) =
+        make_dev((count32 * 4).max(4) as u64, BUFFER_STORAGE | BUFFER_TRANSFER_DST)?;
+    let (blocks_buf, blocks_mem, _) =
+        make_dev(plan.block_bytes.len() as u64, BUFFER_STORAGE | BUFFER_TRANSFER_DST)?;
+    let (bitstream, bitstream_mem, map_bitstream) = make_buffer(
+        gpu,
+        (plan.bitstream_words * 4) as u64,
+        BUFFER_STORAGE,
+        Place::HostShared,
+    )?;
+    let (meta, meta_mem, map_meta) =
+        make_buffer(gpu, meta_padded as u64, BUFFER_STORAGE, Place::HostShared)?;
+    let (byte_lut, byte_lut_mem, _) =
+        make_dev(plan.lut_bytes.len() as u64, BUFFER_STORAGE | BUFFER_TRANSFER_DST)?;
+    let (clusters_buf, clusters_mem, _) =
+        make_dev(plan.cluster_bytes.len() as u64, BUFFER_STORAGE | BUFFER_TRANSFER_DST)?;
+    let (dwt_jobs_buf, dwt_jobs_mem, _) =
+        make_dev(plan.dwt_job_bytes.len() as u64, BUFFER_STORAGE | BUFFER_TRANSFER_DST)?;
+
+    let full = Box::new(Full {
+        plan,
+        planes,
+        planes_mem,
+        staging,
+        staging_mem,
+        map_staging,
+        bands,
+        bands_mem,
+        band_infos: band_infos_buf,
+        band_infos_mem,
+        subs,
+        subs_mem,
+        payload,
+        payload_mem,
+        savings,
+        savings_mem,
+        ops,
+        ops_mem,
+        quant,
+        quant_mem,
+        blocks: blocks_buf,
+        blocks_mem,
+        bitstream,
+        bitstream_mem,
+        map_bitstream,
+        meta,
+        meta_mem,
+        map_meta,
+        byte_lut,
+        byte_lut_mem,
+        clusters: clusters_buf,
+        clusters_mem,
+        dwt_jobs_buf,
+        dwt_jobs_mem,
+    });
+    upload_device_sync(gpu, full.byte_lut, &full.plan.lut_bytes)?;
+    upload_device_sync(gpu, full.band_infos, &full.plan.band_info_bytes)?;
+    upload_device_sync(gpu, full.blocks, &full.plan.block_bytes)?;
+    upload_device_sync(gpu, full.clusters, &full.plan.cluster_bytes)?;
+    upload_device_sync(gpu, full.dwt_jobs_buf, &full.plan.dwt_job_bytes)?;
+    let zero_ops = vec![0u8; ops_entries * 8];
+    upload_device_sync(gpu, full.ops, &zero_ops)?;
+    let bufs = [
+        full.planes,
+        full.bands,
+        full.band_infos,
+        full.subs,
+        full.payload,
+        full.savings,
+        full.ops,
+        full.quant,
+        full.blocks,
+        full.bitstream,
+        full.meta,
+        full.byte_lut,
+        full.clusters,
+        full.dwt_jobs_buf,
+    ];
+    let descs: [BufDesc; 14] = std::array::from_fn(|i| BufDesc {
+        buffer: bufs[i],
+        offset: 0,
+        range: WHOLE,
+    });
+    let writes: [WriteSet; 14] = std::array::from_fn(|i| WriteSet {
+        s_type: 35,
+        p_next: std::ptr::null(),
+        dst: gpu.full_set,
+        binding: i as u32,
+        element: 0,
+        count: 1,
+        desc_type: DESC_STORAGE,
+        image: std::ptr::null(),
+        buffer: &descs[i],
+        texel: std::ptr::null(),
+    });
+    (gpu.procs.update_sets)(gpu.device, 14, writes.as_ptr(), 0, std::ptr::null());
+    gpu.full = Some(full);
+    Ok(())
+}
+
+unsafe fn encode_full(
+    gpu: &mut Gpu,
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    width: u32,
+    height: u32,
+    chroma: Chroma,
+    target: u32,
+    sequence: u32,
+) -> Result<FrameBits, String> {
+    if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
+        return Err("width and height must be even and at least 2".into());
+    }
+    let chroma_444 = chroma == Chroma::Yuv444;
+    let (cw, ch) = if chroma_444 { (width, height) } else { (width / 2, height / 2) };
+    let yb = (width as usize) * (height as usize);
+    let cb = (cw as usize) * (ch as usize);
+    if y.len() < yb || u.len() < cb || v.len() < cb {
+        return Err("plane is short".into());
+    }
+    let need_prepare = match &gpu.full {
+        None => true,
+        Some(f) => f.plan.width != width || f.plan.height != height || f.plan.chroma_444 != chroma_444,
+    };
+    if need_prepare {
+        prepare_full(gpu, width, height, chroma_444, cw, ch)?;
+    }
+    let full = gpu.full.as_ref().ok_or("Vulkan pipeline was not prepared")?;
+    std::ptr::copy_nonoverlapping(y.as_ptr(), full.map_staging, yb);
+    std::ptr::copy_nonoverlapping(u.as_ptr(), full.map_staging.add(yb), cb);
+    std::ptr::copy_nonoverlapping(v.as_ptr(), full.map_staging.add(yb + cb), cb);
+    let meta_ptr = full.map_meta as *mut u32;
+    *meta_ptr.add(full.plan.count32 * 2) = 0;
+    let epoch = {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static EPOCH: AtomicU32 = AtomicU32::new(0);
+        let v = (EPOCH.fetch_add(1, Ordering::Relaxed).wrapping_add(1)) & 0x0fff_ffff;
+        if v == 0 { 1 } else { v }
+    };
+
+    let cmd = gpu.cmd;
     vk((gpu.procs.reset_pool)(gpu.device, gpu.cmd_pool, 0), "vkResetCommandPool")?;
     let begin = BeginInfo { s_type: 42, p_next: std::ptr::null(), flags: 0x1, inherit: std::ptr::null() };
     vk((gpu.procs.begin)(cmd, &begin), "vkBeginCommandBuffer")?;
-    buf_barrier(gpu, cmd, gpu.buf_in, STAGE_HOST, STAGE_COMPUTE, ACCESS_HOST_WRITE, ACCESS_SHADER_READ);
-    buf_barrier(gpu, cmd, gpu.buf_out, STAGE_HOST, STAGE_COMPUTE, ACCESS_HOST_WRITE, ACCESS_SHADER_WRITE);
-    (gpu.procs.bind_pipe)(cmd, BIND_COMPUTE, gpu.pipeline);
-    (gpu.procs.bind_sets)(cmd, BIND_COMPUTE, gpu.layout, 0, 1, &gpu.set, 0, std::ptr::null());
+    full_mem_barrier(
+        gpu,
+        cmd,
+        STAGE_HOST,
+        STAGE_TRANSFER | STAGE_COMPUTE,
+        ACCESS_HOST_WRITE,
+        ACCESS_TRANSFER_READ | ACCESS_SHADER_READ | ACCESS_SHADER_WRITE,
+    );
+    let copy = CopyRegion { src: 0, dst: 0, size: (yb + 2 * cb) as u64 };
+    (gpu.procs.copy)(cmd, full.staging, full.planes, 1, &copy);
+    let savings_bytes = (2052usize * 4) as u64;
+    let quant_bytes = (full.plan.count32 * 4).max(4) as u64;
+    (gpu.procs.fill)(cmd, full.savings, 0, savings_bytes, 0);
+    (gpu.procs.fill)(cmd, full.quant, 0, quant_bytes, 0);
+    full_mem_barrier(
+        gpu,
+        cmd,
+        STAGE_TRANSFER,
+        STAGE_COMPUTE,
+        ACCESS_TRANSFER_WRITE,
+        ACCESS_SHADER_READ | ACCESS_SHADER_WRITE,
+    );
+
+    (gpu.procs.bind_pipe)(cmd, BIND_COMPUTE, gpu.full_pipes[0]);
+    (gpu.procs.bind_sets)(
+        cmd,
+        BIND_COMPUTE,
+        gpu.full_layout,
+        0,
+        1,
+        &gpu.full_set,
+        0,
+        std::ptr::null(),
+    );
+    for level in 0..5usize {
+        let comps = if level == 0 && !full.plan.chroma_444 { 1 } else { 3 };
+        let (gx, gy) = full.plan.dwt_grids[level];
+        let dpush = FullDwtDispatchPush { level: level as u32, pad0: 0, pad1: 0, pad2: 0 };
+        (gpu.procs.push)(
+            cmd,
+            gpu.full_layout,
+            STAGE_COMPUTE,
+            0,
+            std::mem::size_of::<FullDwtDispatchPush>() as u32,
+            &dpush as *const FullDwtDispatchPush as *const u8,
+        );
+        (gpu.procs.dispatch)(cmd, gx, gy, comps as u32);
+        full_mem_barrier(
+            gpu,
+            cmd,
+            STAGE_COMPUTE,
+            STAGE_COMPUTE,
+            ACCESS_SHADER_WRITE,
+            ACCESS_SHADER_READ | ACCESS_SHADER_WRITE,
+        );
+    }
+
+    let bind_stage = |pipe_idx: usize| {
+        (gpu.procs.bind_pipe)(cmd, BIND_COMPUTE, gpu.full_pipes[pipe_idx]);
+        (gpu.procs.bind_sets)(
+            cmd,
+            BIND_COMPUTE,
+            gpu.full_layout,
+            0,
+            1,
+            &gpu.full_set,
+            0,
+            std::ptr::null(),
+        );
+    };
+    bind_stage(1);
+    let qpush = FullQuantPush {
+        stride_words: crate::full::PAYLOAD_STRIDE_WORDS as u32,
+        total8: full.plan.total8 as u32,
+        pad0: 0,
+        pad1: 0,
+    };
     (gpu.procs.push)(
         cmd,
-        gpu.layout,
+        gpu.full_layout,
         STAGE_COMPUTE,
         0,
-        std::mem::size_of::<DwtPush>() as u32,
-        push as *const DwtPush as *const u8,
+        std::mem::size_of::<FullQuantPush>() as u32,
+        &qpush as *const FullQuantPush as *const u8,
     );
-    (gpu.procs.dispatch)(cmd, groups_x, groups_y, 1);
-    buf_barrier(gpu, cmd, gpu.buf_out, STAGE_COMPUTE, STAGE_HOST, ACCESS_SHADER_WRITE, ACCESS_HOST_READ);
+    (gpu.procs.dispatch)(cmd, ((full.plan.total8 as u32) + 63) / 64, 1, 1);
+    full_mem_barrier(
+        gpu,
+        cmd,
+        STAGE_COMPUTE,
+        STAGE_COMPUTE,
+        ACCESS_SHADER_WRITE,
+        ACCESS_SHADER_READ | ACCESS_SHADER_WRITE,
+    );
+
+    bind_stage(2);
+    let apush = FullAnalyzePush {
+        count32: full.plan.count32 as u32,
+        per_sub: full.plan.per_sub as u32,
+        shamt: full.plan.shamt,
+        aligned: full.plan.aligned,
+        epoch,
+    };
+    (gpu.procs.push)(
+        cmd,
+        gpu.full_layout,
+        STAGE_COMPUTE,
+        0,
+        std::mem::size_of::<FullAnalyzePush>() as u32,
+        &apush as *const FullAnalyzePush as *const u8,
+    );
+    (gpu.procs.dispatch)(cmd, ((full.plan.count32 as u32) + 1) / 2, 1, 1);
+    full_mem_barrier(
+        gpu,
+        cmd,
+        STAGE_COMPUTE,
+        STAGE_COMPUTE,
+        ACCESS_SHADER_WRITE,
+        ACCESS_SHADER_READ | ACCESS_SHADER_WRITE,
+    );
+
+    bind_stage(3);
+    (gpu.procs.dispatch)(cmd, 1, 1, 1);
+    full_mem_barrier(
+        gpu,
+        cmd,
+        STAGE_COMPUTE,
+        STAGE_COMPUTE,
+        ACCESS_SHADER_WRITE,
+        ACCESS_SHADER_READ | ACCESS_SHADER_WRITE,
+    );
+
+    bind_stage(4);
+    let mut words_budget = target;
+    if words_budget >= 8 {
+        words_budget -= 8;
+    }
+    let rpush = FullResolvePush {
+        target_words: (words_budget / 4) as i32,
+        per_sub: full.plan.per_sub as u32,
+        count32: full.plan.count32 as u32,
+        epoch,
+    };
+    (gpu.procs.push)(
+        cmd,
+        gpu.full_layout,
+        STAGE_COMPUTE,
+        0,
+        std::mem::size_of::<FullResolvePush>() as u32,
+        &rpush as *const FullResolvePush as *const u8,
+    );
+    (gpu.procs.dispatch)(cmd, 32, 1, 1);
+    full_mem_barrier(
+        gpu,
+        cmd,
+        STAGE_COMPUTE,
+        STAGE_COMPUTE,
+        ACCESS_SHADER_WRITE,
+        ACCESS_SHADER_READ | ACCESS_SHADER_WRITE,
+    );
+
+    bind_stage(5);
+    let ppush = FullPackPush {
+        sequence: sequence & 7,
+        count32: full.plan.count32 as u32,
+        payload_bytes: (full.plan.total8 * crate::full::PAYLOAD_STRIDE_BYTES) as u32,
+        max_words: crate::full::MAX_PACKET_WORDS as u32,
+    };
+    (gpu.procs.push)(
+        cmd,
+        gpu.full_layout,
+        STAGE_COMPUTE,
+        0,
+        std::mem::size_of::<FullPackPush>() as u32,
+        &ppush as *const FullPackPush as *const u8,
+    );
+    (gpu.procs.dispatch)(cmd, full.plan.count32 as u32, 1, 1);
     vk((gpu.procs.end)(cmd), "vkEndCommandBuffer")?;
-    vk((gpu.procs.reset_fence)(gpu.device, 1, &fence), "vkResetFences")?;
+    vk((gpu.procs.reset_fence)(gpu.device, 1, &gpu.fence), "vkResetFences")?;
     let submit = SubmitInfo {
         s_type: 4,
         p_next: std::ptr::null(),
@@ -731,13 +1021,47 @@ unsafe fn submit_level(
         signal_count: 0,
         signals: std::ptr::null(),
     };
-    vk((gpu.procs.submit)(gpu.queue, 1, &submit, fence), "vkQueueSubmit")?;
-    Ok(())
+    vk((gpu.procs.submit)(gpu.queue, 1, &submit, gpu.fence), "vkQueueSubmit")?;
+    wait_fence(gpu, gpu.fence)?;
+
+    let meta = std::slice::from_raw_parts(full.map_meta as *const u32, full.plan.count32 * 2);
+    let bits = std::slice::from_raw_parts(
+        full.map_bitstream as *const u8,
+        full.plan.bitstream_words * 4,
+    );
+    let packed = crate::full::gather_packed(full.plan.count32, meta, bits)?;
+    Ok(FrameBits {
+        width,
+        height,
+        chroma_444,
+        blocks: Vec::new(),
+        packed: Some(packed),
+    })
+}
+
+unsafe fn wait_fence(gpu: &Gpu, fence: u64) -> Result<(), String> {
+    // Spin briefly on the status before falling back to the blocking wait.
+    // The driver's wait wakeup adds latency on short frames.
+    for _ in 0..20_000u32 {
+        let r = (gpu.procs.fence_status)(gpu.device, fence);
+        if r == 0 {
+            return Ok(());
+        }
+        if r != 1 {
+            return vk(r, "vkGetFenceStatus");
+        }
+        std::hint::spin_loop();
+    }
+    vk((gpu.procs.wait)(gpu.device, 1, &fence, 1, 30_000_000_000), "vkWaitForFences")
 }
 
 fn create_device_inner(allow_software: bool) -> Result<Device, String> {
-    if SPIRV.len() < 20 || SPIRV.len() % 4 != 0 || SPIRV[0..4] != [0x03, 0x02, 0x23, 0x07] {
-        return Err("embedded SPIR-V is not a shader module".into());
+    for blob in [
+        SPV_DWT, SPV_QUANT, SPV_ANALYZE, SPV_FINALIZE, SPV_RESOLVE, SPV_PACK,
+    ] {
+        if blob.len() < 20 || blob.len() % 4 != 0 || blob[0..4] != [0x03, 0x02, 0x23, 0x07] {
+            return Err("embedded SPIR-V is not a shader module".into());
+        }
     }
     let (lib, get) = open_loader()?;
     unsafe {
@@ -850,8 +1174,6 @@ fn create_device_inner(allow_software: bool) -> Result<Device, String> {
         let mut mem = std::mem::zeroed::<MemProps>();
         mem_props(phys, &mut mem);
         let procs = Procs {
-            destroy_instance: load(&get, instance, "vkDestroyInstance")?,
-            destroy_device: load(&get, instance, "vkDestroyDevice")?,
             destroy_buffer: load(&get, instance, "vkDestroyBuffer")?,
             free_mem: load(&get, instance, "vkFreeMemory")?,
             create_buffer: load(&get, instance, "vkCreateBuffer")?,
@@ -869,321 +1191,145 @@ fn create_device_inner(allow_software: bool) -> Result<Device, String> {
             push: load(&get, instance, "vkCmdPushConstants")?,
             dispatch: load(&get, instance, "vkCmdDispatch")?,
             copy: load(&get, instance, "vkCmdCopyBuffer")?,
+            fill: load(&get, instance, "vkCmdFillBuffer")?,
             barrier: load(&get, instance, "vkCmdPipelineBarrier")?,
             reset_fence: load(&get, instance, "vkResetFences")?,
+            fence_status: load(&get, instance, "vkGetFenceStatus")?,
             submit: load(&get, instance, "vkQueueSubmit")?,
             wait: load(&get, instance, "vkWaitForFences")?,
             reset_pool: load(&get, instance, "vkResetCommandPool")?,
         };
         let create_shader: FnCreateShader = load(&get, instance, "vkCreateShaderModule")?;
-        let shader_info = ShaderInfo {
-            s_type: 16,
-            p_next: std::ptr::null(),
-            flags: 0,
-            code_size: SPIRV.len(),
-            code: SPIRV.as_ptr() as *const u32,
-        };
-        let mut shader = 0u64;
-        vk(create_shader(device, &shader_info, std::ptr::null(), &mut shader), "vkCreateShaderModule")?;
-        let bindings = [
-            Binding { binding: 0, desc_type: DESC_STORAGE, count: 1, stages: STAGE_COMPUTE, samplers: std::ptr::null() },
-            Binding { binding: 1, desc_type: DESC_STORAGE, count: 1, stages: STAGE_COMPUTE, samplers: std::ptr::null() },
-        ];
-        let set_info = SetLayoutInfo {
+        let set_layout_fn: FnSetLayout = load(&get, instance, "vkCreateDescriptorSetLayout")?;
+        let pipe_layout_fn: FnPipeLayout = load(&get, instance, "vkCreatePipelineLayout")?;
+        let pipe_fn: FnComputePipe = load(&get, instance, "vkCreateComputePipelines")?;
+        let pool_fn: FnPool = load(&get, instance, "vkCreateDescriptorPool")?;
+        let cmd_pool_info = CmdPoolInfo { s_type: 39, p_next: std::ptr::null(), flags: 0, family };
+        let cmd_pool_fn: FnCmdPool = load(&get, instance, "vkCreateCommandPool")?;
+        let mut cmd_pool = 0u64;
+        vk(cmd_pool_fn(device, &cmd_pool_info, std::ptr::null(), &mut cmd_pool), "vkCreateCommandPool")?;
+        let cmd_alloc = CmdAlloc { s_type: 40, p_next: std::ptr::null(), pool: cmd_pool, level: 0, count: 1 };
+        let mut cmds = [0u64; 1];
+        vk((procs.alloc_cmd)(device, &cmd_alloc, cmds.as_mut_ptr()), "vkAllocateCommandBuffers")?;
+        let cmd = cmds[0];
+        let fence_info = FenceInfo { s_type: 8, p_next: std::ptr::null(), flags: 0 };
+        let fence_fn: FnFence = load(&get, instance, "vkCreateFence")?;
+        let mut fence = 0u64;
+        vk(fence_fn(device, &fence_info, std::ptr::null(), &mut fence), "vkCreateFence")?;
+        let entry = CString::new("main").unwrap();
+
+        let full_bindings: Vec<Binding> = (0..FULL_BINDINGS)
+            .map(|b| Binding {
+                binding: b,
+                desc_type: DESC_STORAGE,
+                count: 1,
+                stages: STAGE_COMPUTE,
+                samplers: std::ptr::null(),
+            })
+            .collect();
+        let full_set_info = SetLayoutInfo {
             s_type: 32,
             p_next: std::ptr::null(),
             flags: 0,
-            count: 2,
-            bindings: bindings.as_ptr(),
+            count: FULL_BINDINGS,
+            bindings: full_bindings.as_ptr(),
         };
-        let set_layout_fn: FnSetLayout = load(&get, instance, "vkCreateDescriptorSetLayout")?;
-        let mut set_layout = 0u64;
-        vk(set_layout_fn(device, &set_info, std::ptr::null(), &mut set_layout), "vkCreateDescriptorSetLayout")?;
-        let push = PushRange { stages: STAGE_COMPUTE, offset: 0, size: std::mem::size_of::<Push>() as u32 };
-        let pipe_layout_info = PipeLayoutInfo {
+        let mut full_set_layout = 0u64;
+        vk(
+            set_layout_fn(device, &full_set_info, std::ptr::null(), &mut full_set_layout),
+            "vkCreateDescriptorSetLayout",
+        )?;
+        let full_push = PushRange { stages: STAGE_COMPUTE, offset: 0, size: FULL_PUSH_BYTES };
+        let full_pipe_info = PipeLayoutInfo {
             s_type: 30,
             p_next: std::ptr::null(),
             flags: 0,
             set_count: 1,
-            sets: &set_layout,
+            sets: &full_set_layout,
             push_count: 1,
-            pushes: &push,
+            pushes: &full_push,
         };
-        let pipe_layout_fn: FnPipeLayout = load(&get, instance, "vkCreatePipelineLayout")?;
-        let mut layout = 0u64;
-        vk(pipe_layout_fn(device, &pipe_layout_info, std::ptr::null(), &mut layout), "vkCreatePipelineLayout")?;
-        let entry = CString::new("main").unwrap();
-        let stage = StageInfo {
-            s_type: 18,
-            p_next: std::ptr::null(),
-            flags: 0,
-            stage: STAGE_COMPUTE,
-            module: shader,
-            name: entry.as_ptr(),
-            spec: std::ptr::null(),
-        };
-        let compute = ComputeInfo {
-            s_type: 29,
-            p_next: std::ptr::null(),
-            flags: 0,
-            stage,
-            layout,
-            base: 0,
-            base_index: -1,
-        };
-        let pipe_fn: FnComputePipe = load(&get, instance, "vkCreateComputePipelines")?;
-        let mut pipeline = 0u64;
-        vk(pipe_fn(device, 0, 1, &compute, std::ptr::null(), &mut pipeline), "vkCreateComputePipelines")?;
-        let pool_size = PoolSize { desc_type: DESC_STORAGE, count: 2 };
-        let pool_info = PoolInfo {
+        let mut full_layout = 0u64;
+        vk(
+            pipe_layout_fn(device, &full_pipe_info, std::ptr::null(), &mut full_layout),
+            "vkCreatePipelineLayout",
+        )?;
+        let full_pool_size = PoolSize { desc_type: DESC_STORAGE, count: FULL_BINDINGS };
+        let full_pool_info = PoolInfo {
             s_type: 33,
             p_next: std::ptr::null(),
             flags: 0,
             max_sets: 1,
             size_count: 1,
-            sizes: &pool_size,
+            sizes: &full_pool_size,
         };
-        let pool_fn: FnPool = load(&get, instance, "vkCreateDescriptorPool")?;
-        let mut pool = 0u64;
-        vk(pool_fn(device, &pool_info, std::ptr::null(), &mut pool), "vkCreateDescriptorPool")?;
-        let set_alloc = SetAlloc {
+        let mut full_pool = 0u64;
+        vk(pool_fn(device, &full_pool_info, std::ptr::null(), &mut full_pool), "vkCreateDescriptorPool")?;
+        let full_set_alloc = SetAlloc {
             s_type: 34,
             p_next: std::ptr::null(),
-            pool,
+            pool: full_pool,
             count: 1,
-            layouts: &set_layout,
+            layouts: &full_set_layout,
         };
-        let mut set = 0u64;
-        vk((procs.alloc_sets)(device, &set_alloc, &mut set), "vkAllocateDescriptorSets")?;
-        let cmd_pool_info = CmdPoolInfo { s_type: 39, p_next: std::ptr::null(), flags: 0, family };
-        let cmd_pool_fn: FnCmdPool = load(&get, instance, "vkCreateCommandPool")?;
-        let mut cmd_pool = 0u64;
-        vk(cmd_pool_fn(device, &cmd_pool_info, std::ptr::null(), &mut cmd_pool), "vkCreateCommandPool")?;
-        let cmd_alloc = CmdAlloc { s_type: 40, p_next: std::ptr::null(), pool: cmd_pool, level: 0, count: 2 };
-        let mut cmds = [0u64; 2];
-        vk((procs.alloc_cmd)(device, &cmd_alloc, cmds.as_mut_ptr()), "vkAllocateCommandBuffers")?;
-        let cmd = cmds[0];
-        let cmd_b = cmds[1];
-        let fence_info = FenceInfo { s_type: 8, p_next: std::ptr::null(), flags: 0 };
-        let fence_fn: FnFence = load(&get, instance, "vkCreateFence")?;
-        let mut fence = 0u64;
-        vk(fence_fn(device, &fence_info, std::ptr::null(), &mut fence), "vkCreateFence")?;
-        let mut fence_b = 0u64;
-        vk(fence_fn(device, &fence_info, std::ptr::null(), &mut fence_b), "vkCreateFence")?;
-        let _ = shader;
+        let mut full_set = 0u64;
+        vk((procs.alloc_sets)(device, &full_set_alloc, &mut full_set), "vkAllocateDescriptorSets")?;
+        let mut full_pipes = [0u64; 6];
+        for (i, blob) in [SPV_DWT, SPV_QUANT, SPV_ANALYZE, SPV_FINALIZE, SPV_RESOLVE, SPV_PACK]
+            .iter()
+            .enumerate()
+        {
+            let sh_info = ShaderInfo {
+                s_type: 16,
+                p_next: std::ptr::null(),
+                flags: 0,
+                code_size: blob.len(),
+                code: blob.as_ptr() as *const u32,
+            };
+            let mut module = 0u64;
+            vk(create_shader(device, &sh_info, std::ptr::null(), &mut module), "vkCreateShaderModule")?;
+            let st = StageInfo {
+                s_type: 18,
+                p_next: std::ptr::null(),
+                flags: 0,
+                stage: STAGE_COMPUTE,
+                module,
+                name: entry.as_ptr(),
+                spec: std::ptr::null(),
+            };
+            let ci = ComputeInfo {
+                s_type: 29,
+                p_next: std::ptr::null(),
+                flags: 0,
+                stage: st,
+                layout: full_layout,
+                base: 0,
+                base_index: -1,
+            };
+            vk(pipe_fn(device, 0, 1, &ci, std::ptr::null(), &mut full_pipes[i]), "vkCreateComputePipelines")?;
+        }
         Ok(Device {
             name,
             gpu: std::cell::RefCell::new(Gpu {
                 lib,
-                instance,
                 device,
                 queue: queue_h,
-                layout,
-                pipeline,
-                pool,
-                set,
                 cmd_pool,
                 cmd,
                 fence,
-                cmd_b,
-                fence_b,
-                inflight: false,
-                level_n: 0,
-                family,
                 mem,
-                buf_in: 0,
-                mem_in: 0,
-                buf_out: 0,
-                mem_out: 0,
-                dev_in: 0,
-                dev_in_mem: 0,
-                dev_out: 0,
-                dev_out_mem: 0,
-                map_in: std::ptr::null_mut(),
-                map_out: std::ptr::null_mut(),
-                width: 0,
-                height: 0,
-                chroma_444: false,
-                prefix: 0,
-                upload: 0,
-                ready: false,
-                cap_in: 0,
-                cap_out: 0,
+                full_layout,
+                full_set,
+                full_pipes,
+                full: None,
                 procs,
             }),
         })
     }
 }
 
-fn encode_inner(
-    device: &Device,
-    y: &[u8],
-    u: &[u8],
-    v: &[u8],
-    width: u32,
-    height: u32,
-    chroma: Chroma,
-) -> Result<FrameBits, String> {
-    if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
-        return Err("width and height must be even and at least 2".into());
-    }
-    let chroma_444 = chroma == Chroma::Yuv444;
-    let (cw, ch) = if chroma_444 { (width, height) } else { (width / 2, height / 2) };
-    let yb = (width as usize) * (height as usize);
-    let cb = (cw as usize) * (ch as usize);
-    if y.len() < yb || u.len() < cb || v.len() < cb {
-        return Err("plane is short".into());
-    }
-    let mut gpu = device.gpu.borrow_mut();
-    if !gpu.ready || gpu.width != width || gpu.height != height || gpu.chroma_444 != chroma_444 {
-        prepare(&mut gpu, width, height, cw, ch, chroma_444)?;
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(y.as_ptr(), gpu.map_in, yb);
-        std::ptr::copy_nonoverlapping(u.as_ptr(), gpu.map_in.add(yb), cb);
-        std::ptr::copy_nonoverlapping(v.as_ptr(), gpu.map_in.add(yb + cb), cb);
-        vk((gpu.procs.reset_fence)(gpu.device, 1, &gpu.fence), "vkResetFences")?;
-        let submit = SubmitInfo {
-            s_type: 4,
-            p_next: std::ptr::null(),
-            wait_count: 0,
-            waits: std::ptr::null(),
-            wait_stages: std::ptr::null(),
-            cmd_count: 1,
-            cmds: &gpu.cmd,
-            signal_count: 0,
-            signals: std::ptr::null(),
-        };
-        vk((gpu.procs.submit)(gpu.queue, 1, &submit, gpu.fence), "vkQueueSubmit")?;
-        vk((gpu.procs.wait)(gpu.device, 1, &gpu.fence, 1, 2_000_000_000), "vkWaitForFences")?;
-        let nbytes = gpu.upload;
-        let payload = std::slice::from_raw_parts(gpu.map_out, nbytes);
-        let bytes = block_record(0, payload);
-        Ok(FrameBits {
-            width,
-            height,
-            chroma_444,
-            blocks: vec![BlockMeta { bytes }],
-        })
-    }
-}
-
-fn prepare(gpu: &mut Gpu, width: u32, height: u32, cw: u32, ch: u32, chroma_444: bool) -> Result<(), String> {
-    let tiles = tile_total(width, height, cw, ch);
-    if tiles == 0 || tiles > 8192 {
-        return Err(format!("tile count {tiles} is outside the shader dispatch"));
-    }
-    let in_bytes = (width as u64) * (height as u64) + 2 * (cw as u64) * (ch as u64);
-    let packed_bytes = packed_tile_bytes(tiles);
-    let dev_out_bytes = packed_bytes;
-    let upload_bytes = in_bytes;
-    unsafe {
-        if gpu.buf_in != 0 {
-            for (buf, mem) in [
-                (gpu.buf_in, gpu.mem_in),
-                (gpu.buf_out, gpu.mem_out),
-                (gpu.dev_in, gpu.dev_in_mem),
-                (gpu.dev_out, gpu.dev_out_mem),
-            ] {
-                if buf != 0 {
-                    (gpu.procs.destroy_buffer)(gpu.device, buf, std::ptr::null());
-                    (gpu.procs.free_mem)(gpu.device, mem, std::ptr::null());
-                }
-            }
-            gpu.buf_in = 0;
-            gpu.dev_in = 0;
-        }
-        let (buf_in, mem_in, map_in) = make_buffer(gpu, in_bytes, BUFFER_TRANSFER_SRC, Place::HostWrite)?;
-        let (dev_in, dev_in_mem, _) = make_buffer(gpu, in_bytes, BUFFER_TRANSFER_DST | BUFFER_STORAGE, Place::Device)?;
-        let (dev_out, dev_out_mem, _) = make_buffer(gpu, dev_out_bytes, BUFFER_STORAGE | BUFFER_TRANSFER_SRC, Place::Device)?;
-        let (buf_out, mem_out, map_out) = make_buffer(gpu, packed_bytes, BUFFER_TRANSFER_DST, Place::HostRead)?;
-        let infos = [
-            BufDesc { buffer: dev_in, offset: 0, range: WHOLE },
-            BufDesc { buffer: dev_out, offset: 0, range: WHOLE },
-        ];
-        let writes = [
-            WriteSet {
-                s_type: 35,
-                p_next: std::ptr::null(),
-                dst: gpu.set,
-                binding: 0,
-                element: 0,
-                count: 1,
-                desc_type: DESC_STORAGE,
-                image: std::ptr::null(),
-                buffer: &infos[0],
-                texel: std::ptr::null(),
-            },
-            WriteSet {
-                s_type: 35,
-                p_next: std::ptr::null(),
-                dst: gpu.set,
-                binding: 1,
-                element: 0,
-                count: 1,
-                desc_type: DESC_STORAGE,
-                image: std::ptr::null(),
-                buffer: &infos[1],
-                texel: std::ptr::null(),
-            },
-        ];
-        (gpu.procs.update_sets)(gpu.device, 2, writes.as_ptr(), 0, std::ptr::null());
-        let push = Push {
-            width,
-            height,
-            cw,
-            ch,
-            prefix: tiles,
-            energy: tiles * 512,
-        };
-        let begin = BeginInfo { s_type: 42, p_next: std::ptr::null(), flags: 0x2, inherit: std::ptr::null() };
-        vk((gpu.procs.begin)(gpu.cmd, &begin), "vkBeginCommandBuffer")?;
-        buf_barrier(gpu, gpu.cmd, buf_in, STAGE_HOST, STAGE_TRANSFER, ACCESS_HOST_WRITE, ACCESS_TRANSFER_READ);
-        let in_copy = CopyRegion { src: 0, dst: 0, size: upload_bytes };
-        (gpu.procs.copy)(gpu.cmd, buf_in, dev_in, 1, &in_copy);
-        buf_barrier(gpu, gpu.cmd, dev_in, STAGE_TRANSFER, STAGE_COMPUTE, ACCESS_TRANSFER_WRITE, ACCESS_SHADER_READ);
-        (gpu.procs.bind_pipe)(gpu.cmd, BIND_COMPUTE, gpu.pipeline);
-        (gpu.procs.bind_sets)(gpu.cmd, BIND_COMPUTE, gpu.layout, 0, 1, &gpu.set, 0, std::ptr::null());
-        (gpu.procs.push)(
-            gpu.cmd,
-            gpu.layout,
-            STAGE_COMPUTE,
-            0,
-            std::mem::size_of::<Push>() as u32,
-            &push as *const Push as *const u8,
-        );
-        // One group per luma and chroma tile. Each group lifts, quantizes, and packs.
-        (gpu.procs.dispatch)(gpu.cmd, tiles, 1, 1);
-        buf_barrier(gpu, gpu.cmd, dev_out, STAGE_COMPUTE, STAGE_TRANSFER, ACCESS_SHADER_WRITE, ACCESS_TRANSFER_READ);
-        let out_copy = CopyRegion { src: 0, dst: 0, size: packed_bytes };
-        (gpu.procs.copy)(gpu.cmd, dev_out, buf_out, 1, &out_copy);
-        buf_barrier(gpu, gpu.cmd, buf_out, STAGE_TRANSFER, STAGE_HOST, ACCESS_TRANSFER_WRITE, ACCESS_HOST_READ);
-        vk((gpu.procs.end)(gpu.cmd), "vkEndCommandBuffer")?;
-        gpu.buf_in = buf_in;
-        gpu.mem_in = mem_in;
-        gpu.buf_out = buf_out;
-        gpu.mem_out = mem_out;
-        gpu.dev_in = dev_in;
-        gpu.dev_in_mem = dev_in_mem;
-        gpu.dev_out = dev_out;
-        gpu.dev_out_mem = dev_out_mem;
-        gpu.map_in = map_in;
-        gpu.map_out = map_out;
-        gpu.width = width;
-        gpu.height = height;
-        gpu.chroma_444 = chroma_444;
-        gpu.prefix = tiles;
-        gpu.upload = packed_bytes as usize;
-        gpu.ready = true;
-        let _ = gpu.family;
-    }
-    Ok(())
-}
-
 enum Place {
-    HostWrite,
     Device,
-    HostRead,
     HostShared,
 }
 
@@ -1237,16 +1383,6 @@ fn mem_index(mem: &MemProps, bits: u32, place: &Place) -> Result<u32, String> {
                 }
                 fallback = Some(i);
             }
-            Place::HostRead => {
-                let host = MEM_HOST_VISIBLE | MEM_HOST_COHERENT;
-                if flags & host != host {
-                    continue;
-                }
-                if flags & MEM_HOST_CACHED != 0 {
-                    return Ok(i);
-                }
-                fallback = Some(i);
-            }
             Place::HostShared => {
                 let host = MEM_HOST_VISIBLE | MEM_HOST_COHERENT;
                 if flags & host != host {
@@ -1257,55 +1393,9 @@ fn mem_index(mem: &MemProps, bits: u32, place: &Place) -> Result<u32, String> {
                 }
                 fallback = Some(i);
             }
-            Place::HostWrite => {
-                let host = MEM_HOST_VISIBLE | MEM_HOST_COHERENT;
-                if flags & host != host {
-                    continue;
-                }
-                if flags & MEM_DEVICE_LOCAL == 0 && flags & MEM_HOST_CACHED == 0 {
-                    return Ok(i);
-                }
-                fallback = Some(i);
-            }
         }
     }
     fallback.ok_or_else(|| "no compatible Vulkan memory type".to_string())
-}
-
-unsafe fn buf_barrier(gpu: &Gpu, cmd: u64, buffer: u64, src_stage: u32, dst_stage: u32, src_access: u32, dst_access: u32) {
-    let b = BufBarrier {
-        s_type: 44,
-        p_next: std::ptr::null(),
-        src_access,
-        dst_access,
-        src_queue: u32::MAX,
-        dst_queue: u32::MAX,
-        buffer,
-        offset: 0,
-        size: WHOLE,
-    };
-    (gpu.procs.barrier)(
-        cmd,
-        src_stage,
-        dst_stage,
-        0,
-        0,
-        std::ptr::null(),
-        1,
-        &b,
-        0,
-        std::ptr::null(),
-    );
-}
-
-/// 1024 coefficients per tile, 2 bits each.
-fn packed_tile_bytes(tiles: u32) -> u64 {
-    (tiles as u64) * 256
-}
-
-fn tile_total(width: u32, height: u32, cw: u32, ch: u32) -> u32 {
-    let tx = |n: u32| (n + 31) / 32;
-    tx(width) * tx(height) + 2 * tx(cw) * tx(ch)
 }
 
 fn name_is_software(name: &str) -> bool {
@@ -1603,63 +1693,17 @@ fn open_loader() -> Result<(*mut c_void, GetProc), String> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn spirv_module_is_embedded() {
-        let s = super::SPIRV;
-        assert!(s.len() > 64 && s.len() % 4 == 0);
-        assert_eq!(&s[..4], &[0x03, 0x02, 0x23, 0x07]);
-    }
-
-    #[test]
-    fn wavelet_level_matches_host() {
-        super::pin_named_icd("lvp");
-        let dev = match super::create_device(true) {
-            Ok(dev) => dev,
-            Err(err) => {
-                eprintln!("skip wavelet match: {err}");
-                return;
-            }
-        };
-        let mut gpu = dev.gpu.borrow_mut();
-        let cases = [(64, 64, 128, 128, true), (96, 80, 128, 128, true), (96, 80, 96, 96, false)];
-        for (rw, rh, aw, ah, dc) in cases {
-            let mut src = vec![0f32; (rw * rh) as usize];
-            let mut state = 1u32;
-            for p in &mut src {
-                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                let byte = (state >> 24) as u8;
-                *p = if dc { f32::from(byte) / 255.0 } else { (f32::from(byte) - 128.0) / 255.0 };
-            }
-            let host = crate::rdo_dwt::forward_level(&src, rw, rh, aw, ah, dc);
-            let mut got = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-            unsafe { super::dispatch_into(&mut gpu, &src, rw, rh, aw, ah, dc, true, &mut got) }.expect("dispatch");
-            let mut diffs = 0u32;
-            for b in 0..4 {
-                assert_eq!(host[b].len(), got[b].len(), "band {b} len");
-                for (i, (a, c)) in host[b].iter().zip(got[b].iter()).enumerate() {
-                    if a.to_bits() != c.to_bits() {
-                        diffs += 1;
-                        if diffs <= 6 {
-                            eprintln!(
-                                "case {rw}x{rh} dc={dc} band {b} i {i} host {a:e} gpu {c:e} {:08x}/{:08x}",
-                                a.to_bits(),
-                                c.to_bits()
-                            );
-                        }
-                    }
-                }
-            }
-            assert_eq!(diffs, 0, "case {rw}x{rh} aligned {aw}x{ah} dc={dc}");
+    fn spirv_modules_are_embedded() {
+        for blob in [
+            super::SPV_DWT,
+            super::SPV_QUANT,
+            super::SPV_ANALYZE,
+            super::SPV_FINALIZE,
+            super::SPV_RESOLVE,
+            super::SPV_PACK,
+        ] {
+            assert!(blob.len() > 64 && blob.len() % 4 == 0);
+            assert_eq!(&blob[..4], &[0x03, 0x02, 0x23, 0x07]);
         }
-    }
-
-    #[test]
-    fn tile_count_matches_the_32_grid() {
-        let t720 = super::tile_total(1280, 720, 640, 360);
-        let t1080 = super::tile_total(1920, 1080, 960, 540);
-        assert_eq!(t720, 40 * 23 + 2 * 20 * 12);
-        assert_eq!(t1080, 60 * 34 + 2 * 30 * 17);
-        assert_eq!(super::packed_tile_bytes(t720), (t720 as u64) * 256);
-        assert!(super::packed_tile_bytes(t720) > 60 * 256);
-        assert!(super::packed_tile_bytes(t1080) > 96 * 256);
     }
 }

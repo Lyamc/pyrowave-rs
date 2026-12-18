@@ -1,0 +1,361 @@
+#version 450
+// Canonical full-pipeline analyze stage (Vulkan SPIR-V and generated OpenGL). Two 32x32 blocks per 32-thread group,
+// one thread per quant level. Replicates rdo.rs analyze_band exactly.
+layout(local_size_x = 32) in;
+
+struct BandInfo {
+    int w;
+    int h;
+    float qr;
+    float dist_scale;
+    int off8;
+    int stride8;
+    int n8x;
+    int n8y;
+    int off32;
+    int stride32;
+    int n32x;
+    int n32y;
+    int pix_off;
+    uint pack_quant_code;
+    int pad0;
+    int pad1;
+};
+
+struct Sub {
+    uint code;
+    uint offset;
+    uint planes;
+    uint pad;
+    uint cost[16];
+    float err[16];
+};
+
+struct BlockEntry {
+    int band;
+    int bx;
+    int by;
+    int pad;
+};
+
+struct RdoOp {
+    int quant;
+    uint packed_op;
+};
+
+layout(set = 0, binding = 2) readonly buffer BandInfos {
+    BandInfo infos[];
+} band_infos;
+layout(set = 0, binding = 3) readonly buffer Subs {
+    Sub subs[];
+} subs_buf;
+layout(set = 0, binding = 5) buffer Savings {
+    uint v[];
+} savings;
+layout(set = 0, binding = 6) buffer Ops {
+    RdoOp v[];
+} ops_buf;
+layout(set = 0, binding = 8) readonly buffer Blocks {
+    BlockEntry v[];
+} blocks;
+
+layout(push_constant) uniform AnalyzePush {
+    uint count32;
+    uint per_sub;
+    uint shamt;
+    uint aligned;
+    uint epoch;
+} apc;
+
+shared float s_dist[2][16];
+shared uint s_cost[2][16];
+shared uint s_bucket[2][16];
+
+float tree16f(float v[16]) {
+    precise float a0 = v[0] + v[1];
+    precise float a1 = v[2] + v[3];
+    precise float a2 = v[4] + v[5];
+    precise float a3 = v[6] + v[7];
+    precise float a4 = v[8] + v[9];
+    precise float a5 = v[10] + v[11];
+    precise float a6 = v[12] + v[13];
+    precise float a7 = v[14] + v[15];
+    precise float b0 = a0 + a1;
+    precise float b1 = a2 + a3;
+    precise float b2 = a4 + a5;
+    precise float b3 = a6 + a7;
+    precise float c0 = b0 + b1;
+    precise float c1 = b2 + b3;
+    precise float r = c0 + c1;
+    return r;
+}
+
+uint tree16u(uint v[16]) {
+    uint a0 = v[0] + v[1];
+    uint a1 = v[2] + v[3];
+    uint a2 = v[4] + v[5];
+    uint a3 = v[6] + v[7];
+    uint a4 = v[8] + v[9];
+    uint a5 = v[10] + v[11];
+    uint a6 = v[12] + v[13];
+    uint a7 = v[14] + v[15];
+    uint b0 = a0 + a1;
+    uint b1 = a2 + a3;
+    uint b2 = a4 + a5;
+    uint b3 = a6 + a7;
+    uint c0 = b0 + b1;
+    uint c1 = b2 + b3;
+    return c0 + c1;
+}
+
+float log2_det(float x) {
+    uint bits = floatBitsToUint(x);
+    int exp = int((bits >> 23u) & 0xffu);
+    if (exp == 0) {
+        return -128.0;
+    }
+    int e = exp - 127;
+    float m = uintBitsToFloat((bits & 0x007fffffu) | 0x3f800000u);
+    if (m > uintBitsToFloat(0x3fb504f3u)) {
+        m *= 0.5;
+        e += 1;
+    }
+    precise float f = m - 1.0;
+    precise float p = uintBitsToFloat(0xbd93bb63u);
+    {
+        precise float t = p * f;
+        precise float u = t + uintBitsToFloat(0x3d9b81e1u);
+        p = u;
+    }
+    {
+        precise float t = p * f;
+        precise float u = t + uintBitsToFloat(0xbda4258au);
+        p = u;
+    }
+    {
+        precise float t = p * f;
+        precise float u = t + uintBitsToFloat(0x3dadcd65u);
+        p = u;
+    }
+    {
+        precise float t = p * f;
+        precise float u = t + uintBitsToFloat(0xbdb8aa3bu);
+        p = u;
+    }
+    {
+        precise float t = p * f;
+        precise float u = t + uintBitsToFloat(0x3dc4f9d9u);
+        p = u;
+    }
+    {
+        precise float t = p * f;
+        precise float u = t + uintBitsToFloat(0xbdd30bb1u);
+        p = u;
+    }
+    {
+        precise float t = p * f;
+        precise float u = t + uintBitsToFloat(0x3de347abu);
+        p = u;
+    }
+    {
+        precise float t = p * f;
+        precise float u = t + uintBitsToFloat(0xbdf6384fu);
+        p = u;
+    }
+    {
+        precise float t = p * f;
+        precise float u = t + uintBitsToFloat(0x3e064d42u);
+        p = u;
+    }
+    {
+        precise float t = p * f;
+        precise float u = t + uintBitsToFloat(0xbe13bb63u);
+        p = u;
+    }
+    {
+        precise float t = p * f;
+        precise float u = t + uintBitsToFloat(0x3e24258au);
+        p = u;
+    }
+    {
+        precise float t = p * f;
+        precise float u = t + uintBitsToFloat(0xbe38aa3bu);
+        p = u;
+    }
+    {
+        precise float t = p * f;
+        precise float u = t + uintBitsToFloat(0x3e530bb1u);
+        p = u;
+    }
+    {
+        precise float t = p * f;
+        precise float u = t + uintBitsToFloat(0xbe76384fu);
+        p = u;
+    }
+    {
+        precise float t = p * f;
+        precise float u = t + uintBitsToFloat(0x3e93bb63u);
+        p = u;
+    }
+    {
+        precise float t = p * f;
+        precise float u = t + uintBitsToFloat(0xbeb8aa3bu);
+        p = u;
+    }
+    {
+        precise float t = p * f;
+        precise float u = t + uintBitsToFloat(0x3ef6384fu);
+        p = u;
+    }
+    {
+        precise float t = p * f;
+        precise float u = t + uintBitsToFloat(0xbf38aa3bu);
+        p = u;
+    }
+    {
+        precise float t = p * f;
+        precise float u = t + uintBitsToFloat(0x3fb8aa3bu);
+        p = u;
+    }
+    precise float fp = f * p;
+    return float(e) + fp;
+}
+
+uint bucket_of(float d, float cost, float d_base, float cost_base) {
+    if (cost == cost_base) {
+        return 0u;
+    }
+    precise float nd = d - d_base;
+    precise float num = max(nd, 0.0);
+    precise float den = cost_base - cost;
+    float rd = 1.0 / den;
+    float qd = num * rd;
+    float ed = fma(-qd, den, num);
+    precise float ratio = fma(ed, rd, qd);
+    if (!(ratio > 0.0) || ratio > 1.0e38) {
+        return 0u;
+    }
+    precise float l2 = log2_det(ratio);
+    precise float two = 2.0 * l2;
+    precise float index = 60.0 + two;
+    precise float shifted = index + 0.5;
+    if (!(shifted > 0.0)) {
+        return 0u;
+    }
+    return uint(shifted);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint slot = lid >> 4u;
+    uint qi = lid & 15u;
+    uint bi = gl_WorkGroupID.x * 2u + slot;
+    bool valid = bi < apc.count32;
+
+    BandInfo bi_info;
+    int bx = 0;
+    int by = 0;
+    if (valid) {
+        BlockEntry be = blocks.v[bi];
+        bi_info = band_infos.infos[be.band];
+        bx = be.bx;
+        by = be.by;
+    }
+    float dl[16];
+    uint cl[16];
+    for (int sub = 0; sub < 16; sub++) {
+        if (!valid) {
+            dl[sub] = 0.0;
+            cl[sub] = 0u;
+            continue;
+        }
+        int lx = sub & 3;
+        int ly = sub >> 2;
+        int x8 = 4 * bx + lx;
+        int y8 = 4 * by + ly;
+        if (x8 >= bi_info.n8x || y8 >= bi_info.n8y) {
+            dl[sub] = 0.0;
+            cl[sub] = 0u;
+            continue;
+        }
+        uint si = uint(bi_info.off8 + y8 * bi_info.stride8 + x8);
+        uint planes = subs_buf.subs[si].planes;
+        uint idx = qi;
+        if (idx > planes) {
+            idx = planes;
+        }
+        if (idx > 15u) {
+            idx = 15u;
+        }
+        uint c = subs_buf.subs[si].cost[idx];
+        if (c != 0u) {
+            c += 24u;
+        }
+        dl[sub] = subs_buf.subs[si].err[idx];
+        cl[sub] = c;
+    }
+    if (valid) {
+        float dsum = tree16f(dl);
+        uint csum = tree16u(cl);
+        if (csum != 0u) {
+            csum += 64u;
+        }
+        s_cost[slot][qi] = (csum + 31u) >> 5;
+        s_dist[slot][qi] = dsum;
+    }
+    barrier();
+    if (valid) {
+        float d0 = s_dist[slot][0];
+        float cbase = float(s_cost[slot][0]);
+        uint bucket = 0u;
+        if (qi != 0u) {
+            bucket = bucket_of(s_dist[slot][qi], float(s_cost[slot][qi]), d0, cbase);
+        }
+        s_bucket[slot][qi] = bucket;
+    } else {
+        s_bucket[slot][qi] = 0u;
+    }
+    barrier();
+    if (valid && qi == 0u) {
+        atomicAdd(savings.v[2048], s_cost[slot][0]);
+        for (uint i = 0u; i < 16u; i++) {
+            uint lim = 112u + i;
+            uint bv = s_bucket[slot][i];
+            if (bv > lim) {
+                bv = lim;
+            }
+            s_bucket[slot][i] = bv;
+        }
+        for (uint si = 0u; si < 4u; si++) {
+            uint sh = 1u << si;
+            uint old[16];
+            for (uint i = 0u; i < 16u; i++) {
+                old[i] = s_bucket[slot][i];
+            }
+            for (uint i = 0u; i < 16u; i++) {
+                if (i >= sh) {
+                    uint up = old[i - sh] + sh;
+                    if (up > s_bucket[slot][i]) {
+                        s_bucket[slot][i] = up;
+                    }
+                }
+            }
+        }
+    }
+    barrier();
+    if (valid && qi >= 1u) {
+        uint saving = s_cost[slot][qi - 1u] - s_cost[slot][qi];
+        if (saving != 0u) {
+            uint b = s_bucket[slot][qi];
+            uint subdivision = bi >> apc.shamt;
+            if (b < 128u && subdivision < 16u) {
+                atomicAdd(savings.v[b * 16u + subdivision], saving);
+            }
+            uint op_slot = bi + b * apc.aligned;
+            if (op_slot < 2048u * apc.per_sub) {
+                ops_buf.v[op_slot].quant = int((apc.epoch << 4u) | qi);
+                ops_buf.v[op_slot].packed_op = (bi & 0xffffu) | (saving << 16);
+            }
+        }
+    }
+}

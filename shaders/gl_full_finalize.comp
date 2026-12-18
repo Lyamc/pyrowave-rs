@@ -1,0 +1,52 @@
+#version 430
+// Canonical full-pipeline finalize stage (Vulkan SPIR-V and generated OpenGL). Matches rdo.rs finalize (512 uvec4,
+// Hillis-Steele over steps 1..128).
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 5) buffer Savings {
+    uint v[];
+} savings;
+
+shared uint scan[512];
+shared uint upv[512];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uvec4 vals[4];
+    for (int k = 0; k < 4; k++) {
+        uint t = tid + uint(k) * 128u;
+        uint b = t * 4u;
+        uint x0 = savings.v[b + 0u];
+        uint x1 = savings.v[b + 1u];
+        uint x2 = savings.v[b + 2u];
+        uint x3 = savings.v[b + 3u];
+        x1 = x1 + x0;
+        x2 = x2 + x1;
+        x3 = x3 + x2;
+        vals[k] = uvec4(x0, x1, x2, x3);
+        scan[t] = x3;
+    }
+    barrier();
+    for (uint step = 1u; step < 256u; step <<= 1u) {
+        for (int k = 0; k < 4; k++) {
+            uint t = tid + uint(k) * 128u;
+            upv[t] = (t >= step) ? scan[t - step] : 0u;
+        }
+        barrier();
+        for (int k = 0; k < 4; k++) {
+            uint t = tid + uint(k) * 128u;
+            uvec4 addv = uvec4(upv[t]);
+            vals[k] = vals[k] + addv;
+            scan[t] = vals[k].w;
+        }
+        barrier();
+    }
+    for (int k = 0; k < 4; k++) {
+        uint t = tid + uint(k) * 128u;
+        uint b = t * 4u;
+        savings.v[b + 0u] = vals[k].x;
+        savings.v[b + 1u] = vals[k].y;
+        savings.v[b + 2u] = vals[k].z;
+        savings.v[b + 3u] = vals[k].w;
+    }
+}

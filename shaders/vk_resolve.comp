@@ -1,0 +1,75 @@
+#version 450
+// Canonical full-pipeline resolve stage (Vulkan SPIR-V and generated OpenGL). One thread per bucket (2048).
+layout(local_size_x = 64) in;
+
+struct RdoOp {
+    int quant;
+    uint packed_op;
+};
+
+layout(set = 0, binding = 5) readonly buffer Savings {
+    uint v[];
+} savings;
+layout(set = 0, binding = 6) readonly buffer Ops {
+    RdoOp v[];
+} ops_buf;
+layout(set = 0, binding = 7) buffer Quant {
+    uint v[];
+} quant_data;
+
+layout(push_constant) uniform ResolvePush {
+    int target_words;
+    uint per_sub;
+    uint count32;
+    uint epoch;
+} rpc;
+
+void main() {
+    uint xid = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    if (xid >= 2048u) {
+        return;
+    }
+    int required0 = int(savings.v[2048]) - rpc.target_words;
+    int x = int(xid);
+    int req = required0;
+    if (x != 0) {
+        if (savings.v[x] == savings.v[x - 1]) {
+            return;
+        }
+        req -= int(savings.v[x - 1]);
+    } else if (savings.v[0] == 0u) {
+        return;
+    }
+    if (req <= 0) {
+        return;
+    }
+    uint req_u = uint(req);
+    uint total_saved = 0u;
+    uint i = 0u;
+    while (i < rpc.per_sub && total_saved < req_u) {
+        uint prefix = 0u;
+        for (uint t = 0u; t < 32u; t++) {
+            uint idx = i + t;
+            uint sav = 0u;
+            uint blk = 0u;
+            uint qv = 0u;
+            if (idx < rpc.per_sub) {
+                RdoOp op = ops_buf.v[uint(x) * rpc.per_sub + idx];
+                uint raw = uint(op.quant);
+                if ((raw >> 4u) == rpc.epoch) {
+                    sav = op.packed_op >> 16;
+                    blk = op.packed_op & 0xffffu;
+                    qv = raw & 15u;
+                }
+            }
+            if (sav != 0u && (total_saved + prefix) < req_u) {
+                if (blk < rpc.count32) {
+                    atomicMax(quant_data.v[blk], qv);
+                }
+            }
+            prefix = prefix + sav;
+        }
+        total_saved = total_saved + prefix;
+        i += 32u;
+    }
+}

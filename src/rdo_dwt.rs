@@ -379,6 +379,7 @@ fn load_apron(shared: &mut Shared, src: &[f32], w: i32, h: i32, aw: i32, ah: i32
 
 /// One forward level. `src` is `res_w * res_h` samples (UNORM 0..1, or a previous LL).
 /// Output bands are `aligned/2` on each axis: layer 0 LL, 1 HL, 2 LH, 3 HH.
+#[cfg(test)]
 pub fn forward_level(src: &[f32], res_w: i32, res_h: i32, aligned_w: i32, aligned_h: i32, dc: bool) -> [Vec<f32>; 4] {
     let mut bands = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     forward_level_into(src, res_w, res_h, aligned_w, aligned_h, dc, &mut bands);
@@ -486,13 +487,6 @@ pub(crate) fn note_level(tag: &str, bands: &[Vec<f32>; 4]) {
     }
 }
 
-pub fn plane_from_u8(bytes: &[u8], n: usize) -> Vec<f32> {
-    let mut out = Vec::new();
-    plane_from_u8_into(bytes, n, &mut out);
-    out
-}
-
-/// Divide each byte by 255. Lanes use `f32x8` division, the same operation as the scalar tail.
 pub fn plane_from_u8_into(bytes: &[u8], n: usize, out: &mut Vec<f32>) {
     out.resize(n, 0.0);
     let denom = Simd::<f32, 8>::splat(255.0);

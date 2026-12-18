@@ -1,0 +1,350 @@
+#version 450
+// Canonical full-pipeline pack stage (Vulkan SPIR-V and generated OpenGL). One 16-thread group per 32x32 block.
+layout(local_size_x = 16) in;
+
+struct BandInfo {
+    int w;
+    int h;
+    float qr;
+    float dist_scale;
+    int off8;
+    int stride8;
+    int n8x;
+    int n8y;
+    int off32;
+    int stride32;
+    int n32x;
+    int n32y;
+    int pix_off;
+    uint pack_quant_code;
+    int pad0;
+    int pad1;
+};
+
+struct Sub {
+    uint code;
+    uint offset;
+    uint planes;
+    uint pad;
+    uint cost[16];
+    float err[16];
+};
+
+struct BlockEntry {
+    int band;
+    int bx;
+    int by;
+    int pad;
+};
+
+layout(set = 0, binding = 2) readonly buffer BandInfos {
+    BandInfo infos[];
+} band_infos;
+layout(set = 0, binding = 3) readonly buffer Subs {
+    Sub subs[];
+} subs_buf;
+layout(set = 0, binding = 4) readonly buffer Payload {
+    uint v[];
+} payload;
+layout(set = 0, binding = 7) readonly buffer Quant {
+    uint v[];
+} quant_data;
+layout(set = 0, binding = 8) readonly buffer Blocks {
+    BlockEntry v[];
+} blocks;
+layout(set = 0, binding = 9) buffer Bitstream {
+    uint v[];
+} bitstream;
+layout(set = 0, binding = 10) buffer MetaOut {
+    uint v[];
+} meta_out;
+
+layout(push_constant) uniform PackPush {
+    uint sequence;
+    uint count32;
+    uint payload_bytes;
+    uint max_words;
+} ppc;
+
+const uint MAX_WORDS = 1024u;
+const uint Q_PLANES_OFFSET = 16u;
+const uint Q_PLANES_BITS = 4u;
+
+shared uint s_pkt[MAX_WORDS];
+shared uint s_bank[32];
+shared uint s_code[16];
+shared uint s_meta_code[16];
+shared uint s_meta_off[16];
+shared uint s_plane_bytes[16];
+shared uint s_sign_bits[16];
+shared uint s_bits_meta[16];
+shared uint s_ballot;
+shared uint s_base;
+shared uint s_words;
+
+uint bex(uint v, int off, int bits) {
+    if (bits <= 0) {
+        return 0u;
+    }
+    return (v >> uint(off)) & ((1u << uint(bits)) - 1u);
+}
+
+uint bins(uint v, uint ins, int off, int bits) {
+    uint mask = ((1u << uint(bits)) - 1u) << uint(off);
+    return (v & ~mask) | ((ins << uint(off)) & mask);
+}
+
+uint required_size(uint control) {
+    uint q_bits = bex(control, int(Q_PLANES_OFFSET), int(Q_PLANES_BITS));
+    uint lsbs = control & 0x5555u;
+    uint msbs = control & 0xaaaau;
+    msbs |= msbs >> 1u;
+    return uint(bitCount(lsbs) + bitCount(msbs)) + q_bits * 8u;
+}
+
+uint quantize_code_word(uint control, int quant) {
+    if (quant != 0 && control != 0u) {
+        int q_bits = int(bex(control, int(Q_PLANES_OFFSET), int(Q_PLANES_BITS)));
+        int sub = (q_bits < quant) ? q_bits : quant;
+        q_bits -= sub;
+        quant -= sub;
+        if (quant != 0) {
+            quant = (quant < 3) ? quant : 3;
+            uint plane0 = control & 0x5555u;
+            uint plane1 = (control & 0xaaaau) >> 1u;
+            uint plane2 = plane0 & plane1;
+            while (true) {
+                plane0 = plane1;
+                plane1 = plane2;
+                plane2 = 0u;
+                quant -= 1;
+                if (quant == 0) {
+                    break;
+                }
+            }
+            plane0 &= ~plane1;
+            uint new_word = plane0 | (plane1 << 1u);
+            control = bins(control, new_word, 0, 16);
+        }
+        control = bins(control, uint(q_bits), int(Q_PLANES_OFFSET), int(Q_PLANES_BITS));
+    }
+    return control;
+}
+
+uint modify_quant_code(uint code, int quant) {
+    int e = int(bex(code, 3, 5));
+    e = (e - quant > 0) ? (e - quant) : 0;
+    return bins(code, uint(e), 3, 5);
+}
+
+uint load_payload_byte(uint idx) {
+    if (idx >= ppc.payload_bytes) {
+        return 0u;
+    }
+    uint word = payload.v[idx >> 2u];
+    return (word >> ((idx & 3u) * 8u)) & 0xffu;
+}
+
+void pkt_put_byte(uint byteoff, uint val) {
+    uint wi = byteoff >> 2u;
+    uint sh = (byteoff & 3u) * 8u;
+    atomicOr(s_pkt[wi], (val & 0xffu) << sh);
+}
+
+void flush_sign_bits(uint bits, uint count, uint start) {
+    if (bits == 0u || count == 0u) {
+        return;
+    }
+    uint word = start >> 5u;
+    uint sh = start & 31u;
+    if (word < 32u) {
+        atomicOr(s_bank[word], bits << sh);
+    }
+    if (sh != 0u && count + sh > 32u && word + 1u < 32u) {
+        atomicOr(s_bank[word + 1u], bits >> (32u - sh));
+    }
+}
+
+void main() {
+    uint block_index = gl_WorkGroupID.x;
+    if (block_index >= ppc.count32) {
+        return;
+    }
+    uint lid = gl_LocalInvocationID.x;
+    BlockEntry be = blocks.v[block_index];
+    BandInfo info = band_infos.infos[be.band];
+    int gx = be.bx;
+    int gy = be.by;
+    for (uint w = lid; w < 32u; w += 16u) {
+        s_bank[w] = 0u;
+    }
+    if (lid == 0u) {
+        s_ballot = 0u;
+        s_base = 0u;
+        s_words = 0u;
+    }
+    barrier();
+
+    uint sub = lid;
+    int lx = int(sub & 3u);
+    int ly = int(sub >> 2u);
+    int x8 = 4 * gx + lx;
+    int y8 = 4 * gy + ly;
+    bool in_range = (x8 < info.n8x) && (y8 < info.n8y);
+    int q = int(quant_data.v[block_index]);
+
+    uint meta_code = 0u;
+    uint meta_off = 0u;
+    uint nb = 0u;
+    uint cw = 0u;
+    bool is_live = false;
+    uint plane_bytes = 0u;
+    uint sign_bits = 0u;
+    uint bits_meta = 0u;
+    if (in_range) {
+        uint si = uint(info.off8 + y8 * info.stride8 + x8);
+        meta_code = subs_buf.subs[si].code;
+        meta_off = subs_buf.subs[si].offset;
+        uint idx = uint(q);
+        uint planes = subs_buf.subs[si].planes;
+        if (idx > planes) {
+            idx = planes;
+        }
+        if (idx > 15u) {
+            idx = 15u;
+        }
+        nb = subs_buf.subs[si].cost[idx];
+        cw = quantize_code_word(meta_code, q);
+        is_live = (cw & 0xffffu) != 0u;
+        plane_bytes = required_size(cw);
+        sign_bits = nb - plane_bytes * 8u;
+        bits_meta = (nb != 0u) ? (nb + 24u) : 0u;
+    }
+    s_code[sub] = cw;
+    s_meta_code[sub] = meta_code;
+    s_meta_off[sub] = meta_off;
+    s_plane_bytes[sub] = plane_bytes;
+    s_sign_bits[sub] = sign_bits;
+    s_bits_meta[sub] = bits_meta;
+    if (is_live) {
+        atomicOr(s_ballot, 1u << sub);
+    }
+    barrier();
+
+    uint total_bits = 0u;
+    for (int i = 0; i < 16; i++) {
+        total_bits += s_bits_meta[i];
+    }
+    uint words = (total_bits + 31u) / 32u;
+    if (words != 0u) {
+        words += 2u;
+    }
+    if (words == 0u) {
+        if (lid == 0u) {
+            meta_out.v[block_index * 2u] = 0u;
+            meta_out.v[block_index * 2u + 1u] = 0u;
+        }
+        return;
+    }
+    if (words > MAX_WORDS) {
+        words = MAX_WORDS;
+    }
+    for (uint w = lid; w < words; w += 16u) {
+        s_pkt[w] = 0u;
+    }
+    barrier();
+    if (lid == 0u) {
+        uint base = atomicAdd(meta_out.v[ppc.count32 * 2u], words);
+        s_base = base;
+        s_words = words;
+        uint ballot = s_ballot;
+        uint w0 = ballot | (words << 16u) | ((ppc.sequence & 7u) << 28u);
+        uint w1 = modify_quant_code(info.pack_quant_code, q) | (block_index << 8u);
+        s_pkt[0] = w0;
+        s_pkt[1] = w1;
+    }
+    barrier();
+    uint base_word = s_base;
+    uint ballot = s_ballot;
+    uint nsub = uint(bitCount(ballot));
+    uint total_plane_bytes = 0u;
+    uint total_sign_bits = 0u;
+    for (int i = 0; i < 16; i++) {
+        total_plane_bytes += s_plane_bytes[i];
+        total_sign_bits += s_sign_bits[i];
+    }
+    uint plane_excl = 0u;
+    uint sign_excl = 0u;
+    for (int i = 0; i < int(sub); i++) {
+        plane_excl += s_plane_bytes[i];
+        sign_excl += s_sign_bits[i];
+    }
+    if (is_live) {
+        uint hdr = uint(bitCount(ballot & ((1u << sub) - 1u)));
+        pkt_put_byte(8u + 2u * hdr, cw & 0xffu);
+        pkt_put_byte(8u + 2u * hdr + 1u, (cw >> 8u) & 0xffu);
+        pkt_put_byte(8u + 2u * nsub + hdr, (cw >> 16u) & 0xffu);
+        uint in_off = meta_off;
+        uint out_off = 8u + 3u * nsub + plane_excl;
+        uint local_sign = sign_excl;
+        uint sign_start = local_sign;
+        uint sign_bits = 0u;
+        uint sign_count = 0u;
+        uint in_q = bex(meta_code, int(Q_PLANES_OFFSET), int(Q_PLANES_BITS));
+        uint out_q = bex(cw, int(Q_PLANES_OFFSET), int(Q_PLANES_BITS));
+        for (int bit = 0; bit < 16; bit += 2) {
+            uint out_planes = bex(cw, bit, 2) + out_q;
+            uint in_planes = bex(meta_code, bit, 2) + in_q;
+            if (in_planes != 0u) {
+                in_planes += 1u;
+            }
+            uint sign_plane = load_payload_byte(in_off);
+            if (out_planes != 0u) {
+                uint significant = 0u;
+                uint src_i = in_off + 1u;
+                for (uint p = 0u; p < out_planes; p++) {
+                    uint byte_v = load_payload_byte(src_i);
+                    significant |= byte_v;
+                    pkt_put_byte(out_off, byte_v);
+                    out_off += 1u;
+                    src_i += 1u;
+                }
+                uint sig = significant;
+                while (sig != 0u) {
+                    int b = findLSB(sig);
+                    sig &= sig - 1u;
+                    uint sign_bit = (sign_plane >> uint(b)) & 1u;
+                    sign_bits |= sign_bit << sign_count;
+                    sign_count += 1u;
+                    local_sign += 1u;
+                    if (sign_count == 32u) {
+                        flush_sign_bits(sign_bits, 32u, sign_start);
+                        sign_start = local_sign;
+                        sign_bits = 0u;
+                        sign_count = 0u;
+                    }
+                }
+            }
+            in_off += in_planes;
+        }
+        if (sign_count != 0u) {
+            flush_sign_bits(sign_bits, sign_count, sign_start);
+        }
+    }
+    barrier();
+    uint sign_bytes = (total_sign_bits + 7u) / 8u;
+    uint sign_base = 8u + 3u * nsub + total_plane_bytes;
+    for (uint i = lid; i < sign_bytes; i += 16u) {
+        uint word = s_bank[i >> 2u];
+        uint byte_v = (word >> ((i & 3u) * 8u)) & 0xffu;
+        pkt_put_byte(sign_base + i, byte_v);
+    }
+    barrier();
+    for (uint w = lid; w < s_words; w += 16u) {
+        bitstream.v[base_word + w] = s_pkt[w];
+    }
+    if (lid == 0u) {
+        meta_out.v[block_index * 2u] = base_word;
+        meta_out.v[block_index * 2u + 1u] = s_words;
+    }
+}
